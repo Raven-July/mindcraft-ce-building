@@ -29,6 +29,7 @@ function availableTools(agent) {
     const nativeVision = visionSettings(agent?.prompter?.profile, settings).nativeVision;
     for (const command of getCommands()) {
         const name = command.name.slice(1);
+        if (agent?.prompter?.use_brain && ['startConversation','endConversation'].includes(name)) continue;
         if ((nativeVision && ['lookAtPlayer','lookAtPosition'].includes(name)) || !enabled(agent, name) || isCommandHidden(agent, name)) continue;
         const properties = Object.fromEntries(Object.entries(command.params || {}).map(([key, param]) => [key, {
             type: types[param.type] || param.type, description: param.description,
@@ -84,6 +85,12 @@ export async function executeTool(agent, name, args = {}) {
     for (const [key, prop] of Object.entries(schema.properties)) {
         let value = args[key];
         if (value === undefined && !schema.required.includes(key)) { values.push(undefined); continue; }
+        // Some models serialize map coordinates as JSON strings. Accept only
+        // unambiguous, safe integer strings for this read-only survey tool.
+        if (tool.name === 'topography' && typeof value === 'string' && /^-?\d+$/.test(value)) {
+            const coordinate = Number(value);
+            if (Number.isSafeInteger(coordinate)) value = coordinate;
+        }
         const valid = prop.type === 'integer' ? Number.isSafeInteger(value)
             : prop.type === 'number' ? typeof value === 'number' && Number.isFinite(value)
             : prop.type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)

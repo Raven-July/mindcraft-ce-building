@@ -17,7 +17,7 @@ export class RPAgent {
     async transform(message, source) {
         if (this.agent.prompter.profile?.use_rp_agent === false) return message;
         const memory = this._getPlayerMemory(source);
-        memory.push({role:'user',content:`Rewrite this message briefly in character for ${source}, preserving all facts. Do not suppress it or add claims: ${message}`});
+        memory.push({role:'user',content:`You are ${this.agent.name}, speaking directly to ${source}. Address them as you, not as an absent third person. Rewrite this message briefly in character for them, preserving all facts. Do not suppress it or add claims: ${message}`});
         try {
             const notes=this.playerNotes[source];
             const [text] = await this.agent.prompter.handleRequest('rp', [
@@ -38,8 +38,12 @@ export class RPAgent {
         const memory = this._getPlayerMemory(source);
 
         let userContent = `${source}: ${message}`;
+        const system = this.agent.agentSystem;
+        if (system) userContent += `\nYou are ${this.agent.name}; you are speaking directly to ${source}. In the message history, in means from ${source} and out means from you to ${source}. Address ${source} as you, not as an absent third person.\nRecent messages: ${JSON.stringify(system.mailbox.forPeer(source))}\nTask records: ${system.ledger.context(this.agent.name)}\nCurrent task progress: ${this.agent.actions?.progress?.message || 'none'}`;
         if (brainContext?.thoughts)
             userContent += `\n\n[Brain's analysis]: ${brainContext.thoughts}`;
+        if (brainContext?.reply) userContent += `\nBrain's suggested factual reply: ${brainContext.reply}`;
+        userContent += '\nChoose whether to reply. If no reply is needed, leave chat_response empty and explain the decision briefly in silence_reason. Do not invent task progress.';
         memory.push({ role: 'user', content: userContent });
 
         const notes = this.playerNotes[source];
@@ -60,10 +64,11 @@ export class RPAgent {
             );
         } catch (error) {
             log.error('LLM request failed:', error);
+            await this.agent.diagnostic?.('RP','Reply unavailable: model request failed.');
             return null;
         }
 
-        if (!response) return null;
+        if (!response) {await this.agent.diagnostic?.('RP','Reply unavailable: model returned no response.');return null;}
 
         let parsed;
         try {
@@ -85,6 +90,7 @@ export class RPAgent {
             this._updateNotes(source, parsed.relationship_updates);
 
         log.info(`Response to ${source}: ${parsed.chat_response}`);
+        if (!parsed.chat_response?.trim()) await this.agent.diagnostic?.('RP',`No reply: ${parsed.silence_reason || 'No response needed.'}`);
         if (parsed.internal_notes)
             log.debug(`Notes about ${source}: ${parsed.internal_notes}`);
 

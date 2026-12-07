@@ -9,9 +9,9 @@ import { readFile } from 'node:fs/promises';
 import { parseBuildingSnapshot, buildingSnapshotSummary } from '../building_inspections.js';
 
 const controls = [
-    functionTool('taskDone','Declare the assigned objective complete, with factual evidence.',{summary:{type:'string'}},[]),
+    functionTool('taskDone','Declare the assigned objective complete with factual evidence covering its requirements; do not claim unfinished or unverified work as complete.',{summary:{type:'string'}}),
     functionTool('taskBlocked','Return control to the Brain with a specific blocker after reasonable recovery attempts.',{reason:{type:'string'}}),
-    functionTool('requestTools','Request additional available tools for this directive. For substantial repetitive building, request executeCode when useful; it may be disabled. Use help to discover available tools.',{names:{type:'array',items:{type:'string'}},reason:{type:'string'}},['names']),
+    functionTool('requestTools','Request additional available tools for this directive. For substantial repetitive building, request executeCode when useful. For visual observation, request observePosition, observeFrom or observePlayer when useful. Tools may be disabled; use help to discover available tools.',{names:{type:'array',items:{type:'string'}},reason:{type:'string'}},['names']),
 ];
 
 export class TaskAgent {
@@ -46,7 +46,7 @@ export class TaskAgent {
         this.is_running=true;
         let narrator;
         try {
-            narrator=new ToolNarrator(this.agent,this.source);
+            narrator=new ToolNarrator(this.agent,this.source,{diagnostic:!conversation && this.agent.prompter.use_brain});
             this.narrator=narrator;
             this.requestRole=conversation?'conversation':'task';
             for(let step=1;step<=maxSteps;step++) {
@@ -95,7 +95,8 @@ export class TaskAgent {
                         if(control) validateArguments(control,call.arguments);
                         executed++;batchExecuted++;
                         if(!conversation&&call.name==='taskDone') {
-                            handoff={work_done:true,chat_response:call.arguments.summary||visible};
+                            if(!call.arguments.summary.trim()) throw new Error('taskDone requires a factual completion summary');
+                            handoff={work_done:true,chat_response:call.arguments.summary};
                             result=toolResult('ok','Task completion handed to Brain.');
                         } else if(!conversation&&call.name==='taskBlocked') {
                             if(typeof call.arguments.reason!=='string'||!call.arguments.reason.trim()) throw new Error('taskBlocked requires a reason');
@@ -134,6 +135,9 @@ export class TaskAgent {
                         ...(result.attachments?.length ? {attachments:result.attachments} : {})});
                     await this.agent.history?.add('system',`${call.name}: ${recordedContent}`);
                     this.lastResults.push({name:call.name,...result,text:recordedContent});this.lastResults=this.lastResults.slice(-8);
+                    const ledger=this.agent.agentSystem?.ledger;
+                    if(!conversation && this.directive?.taskId && ledger?.get(this.directive.taskId))
+                        ledger.update(this.directive.taskId,{progress:`${call.name}: ${recordedContent}`.slice(0,500)});
                     if(!control) await narrator.afterTool(result,call);
                     if(handoff) break;
                 }

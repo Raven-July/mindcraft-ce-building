@@ -64,6 +64,7 @@ export const rpAgentResponseFormat = {
             "type": "object",
             "properties": {
                 "chat_response": { "type": "string", "description": "Reply to send to the player." },
+                "silence_reason": { "type": "string", "description": "Brief diagnostic explanation when choosing not to reply; otherwise empty." },
                 "internal_notes": { "type": "string", "description": "Private notes about this player." },
                 "relationship_updates": { "type": "string", "description": "Relationship changes (trust, feelings, etc.)." }
             },

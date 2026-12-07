@@ -692,6 +692,61 @@
                             `Decisions: ${a.decisions?.enabled ? a.decisions.provider : 'off'}${a.decisions?.last_error ? ` · ${a.decisions.last_error}` : ''}`,
                         ];
                         agentSystemEl.textContent = lines.join('\n');
+                        const taskListEl = document.getElementById(`taskList-${name}`);
+                        if (taskListEl) {
+                            const tasks = a.tasks || [];
+                            const signature = JSON.stringify([tasks, a.directive?.taskId]);
+                            if (taskListEl.dataset.signature !== signature) {
+                                const openIds = new Set([...taskListEl.querySelectorAll('details[open]')].map(el => el.dataset.key));
+                                const previousKeys = new Set([...taskListEl.querySelectorAll('details')].map(el => el.dataset.key));
+                                taskListEl.replaceChildren();
+                                taskListEl.dataset.signature = signature;
+                                if (!tasks.length) taskListEl.textContent = '暂无任务记录';
+                                const own = t => !t.assignee || t.assignee.toLowerCase() === name.toLowerCase();
+                                const sections = [
+                                    ['own-active', '自己的进行中 / 待处理', tasks.filter(t => own(t) && !['completed','cancelled'].includes(t.status)), true],
+                                    ['own-done', '自己的已完成 / 已取消', tasks.filter(t => own(t) && ['completed','cancelled'].includes(t.status)), false],
+                                    ['peer', '其他人的任务（报告，非本机执行）', tasks.filter(t => !own(t)), true],
+                                ];
+                                const labels = {planned:'待处理',running:'执行中',blocked:'受阻',paused:'暂停',completed:'已完成',cancelled:'已取消'};
+                                for (const [key, title, items, defaultOpen] of sections) {
+                                    if (!items.length) continue;
+                                    const group = document.createElement('details');
+                                    group.dataset.key = key;
+                                    group.open = previousKeys.has(key) ? openIds.has(key) : defaultOpen;
+                                    const heading = document.createElement('summary');
+                                    heading.textContent = `${title} (${items.length})`;
+                                    group.appendChild(heading);
+                                    for (const task of items) {
+                                        const item = document.createElement('details');
+                                        item.dataset.key = `task-${task.id}`;
+                                        item.open = openIds.has(item.dataset.key);
+                                        const summary = document.createElement('summary');
+                                        const peer = !own(task);
+                                        const status = peer ? (task.reportedStatus ? `对方报告：${labels[task.reportedStatus] || task.reportedStatus}` : '状态未证实') :
+                                            task.status === 'running' && a.directive?.taskId !== task.id ? '执行状态待核对' : (labels[task.status] || task.status);
+                                        const shortObjective = task.objective.length > 120 ? `${task.objective.slice(0, 120)}…` : task.objective;
+                                        summary.textContent = `[${status}] ${shortObjective}${peer ? ` · ${task.assignee}` : ''}`;
+                                        item.appendChild(summary);
+                                        const fields = [];
+                                        if (task.objective.length > 120) fields.push(`完整任务：${task.objective}`);
+                                        if (task.parentId) fields.push(`上级：${tasks.find(parent => parent.id === task.parentId)?.objective || task.parentId}`);
+                                        if (task.location) fields.push(`位置：${task.location}`);
+                                        if (task.reportedBy) fields.push(`报告人：${task.reportedBy}`);
+                                        if (task.progress) fields.push(`进度：${task.progress}`);
+                                        if (task.evidence && task.evidence.trim() !== (task.progress || '').trim()) fields.push(`证据：${task.evidence}`);
+                                        if (fields.length) {
+                                            const detail = document.createElement('div');
+                                            detail.style.cssText = 'margin-left:1.2em;white-space:pre-wrap;overflow-wrap:anywhere;';
+                                            detail.textContent = fields.join('\n');
+                                            item.appendChild(detail);
+                                        }
+                                        group.appendChild(item);
+                                    }
+                                    taskListEl.appendChild(group);
+                                }
+                            }
+                        }
                     }
                     if (posEl && gp.position) {
                         const p = gp.position;
@@ -937,6 +992,10 @@
                             <details class="cell" style="grid-column: 1 / -1;">
                                 <summary>Agent status</summary>
                                 <div id="agentSystem-${agent.name}" style="white-space:pre-wrap;overflow-wrap:anywhere;">Waiting for state…</div>
+                            </details>
+                            <details class="cell" style="grid-column: 1 / -1;">
+                                <summary>Task list</summary>
+                                <div id="taskList-${agent.name}" style="white-space:pre-wrap;overflow-wrap:anywhere;">Waiting for state...</div>
                             </details>
                             <div class="agent-inventory" id="inventorySection-${agent.name}" style="${invStyle} grid-column: 1 / -1;">
                                 <h3>Inventory</h3>

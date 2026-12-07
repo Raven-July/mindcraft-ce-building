@@ -21,6 +21,7 @@ import { DecisionService } from './decisions.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
 import { pushPositionIfMoved } from './topography/service.js';
 import { Feed } from './topography/feed.js';
+import { BotMessageAssembler, splitBotMessage } from './dm_chunks.js';
 
 /** The chat command that applies a profile's skin, or null when the profile doesn't set one. */
 export function skinCommand(profile) {
@@ -176,6 +177,7 @@ export class Agent {
         
         const respondFunc = async (username, message) => {
             if (message === "") return;
+            if (/^\[[^\]]+\/(?:Brain|RP|Task|DM)\]/.test(message)) return;
             if (username === this.name) return;
             if (settings.only_chat_with.length > 0 && !settings.only_chat_with.includes(username)) return;
             try {
@@ -185,10 +187,11 @@ export class Agent {
 
                 console.log(this.name, 'received message from', username, ':', message);
 
-                if (convoManager.isOtherAgent(username)) {
-                    console.warn('received whisper from other bot??')
-                }
-                else {
+                if (convoManager.isOtherAgent(username) && this.agentSystem?.agent?.prompter?.use_brain) {
+                    this.botMessageAssembler ||= new BotMessageAssembler();
+                    const assembled=this.botMessageAssembler.receive(username,message);
+                    if (assembled !== null) await this.handleMessage(username, assembled);
+                } else if (!convoManager.isOtherAgent(username)) {
                     let translation = await handleEnglishTranslation(message);
                     this.handleMessage(username, translation);
                 }
@@ -223,7 +226,7 @@ export class Agent {
         }
         if (save_data?.last_sender) {
             this.last_sender = save_data.last_sender;
-            if (convoManager.otherAgentInGame(this.last_sender)) {
+            if (!this.prompter.use_brain && convoManager.otherAgentInGame(this.last_sender)) {
                 const msg_package = {
                     message: `You have restarted and this message is auto-generated. Continue the conversation with me.`,
                     start: true
@@ -339,6 +342,7 @@ export class Agent {
 
         // Handle other user messages
         await this.history.add(source, message);
+        if (!self_prompt && this.prompter.use_brain) this.agentSystem?.mailbox?.add('in',source,message);
         this.history.save();
 
         if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
@@ -417,12 +421,27 @@ export class Agent {
     }
 
     async routeResponse(to_player, message) {
-        if (this.shut_up) return;
+        if (this.shut_up) return false;
         let self_prompt = to_player === 'system' || to_player === this.name;
         if (self_prompt && this.last_sender) {
             // this is for when the agent is prompted by system while still in conversation
             // so it can respond to events like death but be routed back to the last sender
             to_player = this.last_sender;
+        }
+
+        if (this.prompter.use_brain && to_player && !['system', this.name, 'ADMIN'].includes(to_player)) {
+            const isBot=convoManager.isOtherAgent(to_player);
+            const parts=splitBotMessage(message);
+            for(let i=0;i<parts.length;i++) {
+                if(i) await new Promise(resolve=>setTimeout(resolve,750));
+                // Framing is only understood by the other Brain-mode bot. Human players
+                // get ordinary readable whispers.
+                this.bot.whisper(to_player,isBot ? parts[i].wire : parts[i].text);
+                if(isBot && settings.chat_bot_messages && this.diagnostic)
+                    this.diagnostic('DM',`To ${to_player}${parts.length>1?` (${i+1}/${parts.length})`:''}: ${parts[i].text}`);
+            }
+            if(parts.length) this.agentSystem?.mailbox?.add('out',to_player,message);
+            return;
         }
 
         if (convoManager.isOtherAgent(to_player) && convoManager.inConversation(to_player)) {
@@ -431,9 +450,16 @@ export class Agent {
         }
         else {
             // otherwise, use open chat
-            this.openChat(message);
+            return await this.openChat(message);
             // note that to_player could be another bot, but if we get here the conversation has ended
         }
+    }
+
+    diagnostic(role, text) {
+        const line = `[${this.name}/${role}] ${String(text).replace(/\s+/g,' ').slice(0,180)}`;
+        console.log(line);
+        if (settings.chat_ingame && this.bot?.chat) this.bot.chat(line);
+        sendOutputToServer(this.name, line);
     }
 
     async openChat(message) {
@@ -453,6 +479,7 @@ export class Agent {
             for (let username of settings.only_chat_with) {
                 this.bot.whisper(username, message);
             }
+            return true;
         }
         else {
             if (settings.speak) {
@@ -460,6 +487,7 @@ export class Agent {
             }
             if (settings.chat_ingame) {this.bot.chat(message);}
             sendOutputToServer(this.name, message);
+            return Boolean(settings.chat_ingame);
         }
     }
 

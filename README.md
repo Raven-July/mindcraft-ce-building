@@ -100,6 +100,10 @@ Native function calling is **enabled by default**. Brain/Task/RP orchestration, 
 - **`decisions.enabled`** enables a separate classifier. Without Brain, it only classifies player chat. MindServer ADMIN messages bypass it. With Brain, it also helps check task progress and goals. It needs a supported decision endpoint and credentials.
 - **`model_selection.enabled`** lets Brain choose a Task model from your configured roster for each task. Fixed `brain_model`, `task_model` and `rp_model` overrides are also available; empty values use the main model.
 - **`tool_narration`** selects `all`, `periodic` (default), or `none`. Periodic updates use plain language after three completed tools or 30 seconds of silence during work. Questions, completion and important blockers remain visible.
+
+With Brain mode enabled, player and bot replies use Minecraft whispers. The Agent status panel has a Task list with recorded objectives, progress and completion reports. These records are saved in the agent's existing memory file, scoped to the world, and restored after restart; a formerly running task becomes paused. Completion evidence is the agent's report and should be checked against the world when it matters.
+
+Brain-mode task narration and brief role-labelled decisions are sent to public chat as diagnostics when `chat_ingame` is enabled. `chat_bot_messages` additionally mirrors bot-to-bot whispers to diagnostics. Bot-to-bot replies have a cooldown to limit loops. `brain_idle_seconds` controls autonomous idle reflection (default 300 seconds; 0 disables it). A stop request pauses autonomous reflection until another player or bot message arrives. Idle reflection can result in new world actions, so set the interval to 0 if you only want explicitly requested work.
 - **`prompt_format`** selects `auto` or `xml`. Explicit profile prompts and the legacy `use_xml_prompts` flag remain supported.
 - **`load_memory`** restores saved conversation and agent state at startup. It defaults to `false`; memory is saved automatically. With the default setting, a restart starts fresh.
 

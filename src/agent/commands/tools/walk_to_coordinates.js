@@ -40,7 +40,7 @@ function nearbyObstacles(bot, target) {
 
 class WalkToCoordinates extends BaseTool {
     constructor() {
-        super('walkToCoordinates', 'Walk to a coordinate using normal collision-aware pathfinding, never teleporting even in cheat mode. Use for physically testing stairs, doors and routes; report a route as passable only after a successful walk. Does not break or place blocks; can open wooden doors. Reports actual position and nearby blocks on failure.',
+        super('walkToCoordinates', 'Walk to a coordinate using normal collision-aware pathfinding, never teleporting even in cheat mode. Use for physically testing stairs, doors and routes; report a route as passable only after a successful walk. Does not break or place blocks; can open wooden doors. Reports actual position and nearby blocks on failure. A successful walk does not verify block orientation or design.',
             [number('x','Destination X coordinate.',true),number('y','Destination feet Y coordinate.',true),number('z','Destination Z coordinate.',true),
                 number('closeness','Goal radius in blocks, 0 to 4 (default 0, requiring the destination block; use 0 to verify reaching an upper floor).'),
                 number('timeoutMs','Maximum walking time in milliseconds, 1000 to 120000 (default 30000).')]);
@@ -80,7 +80,7 @@ class WalkToCoordinates extends BaseTool {
             const actual=point(bot.entity.position), targetBlock=point(goalPos);
             const reached=goal.isEnd(bot.entity.position.floored());
             const evidence={start,actual,target:targetBlock,closeness,reached};
-            if (reached && !failure) return toolResult('ok',`Walk completed without teleporting: ${JSON.stringify(evidence)}`);
+            if (reached && !failure) return toolResult('ok',`Walk completed without teleporting: ${JSON.stringify(evidence)}. Reachability only; block orientation and design were not verified.`);
             evidence.nearbyBlocks=nearbyObstacles(bot,target);
             evidence.reason=failure?.message || 'The pathfinder stopped before reaching the goal.';
             return toolResult('failed',`Walking did not reach the goal: ${JSON.stringify(evidence)}`,['timeout','stuck'].includes(failure?.code)?failure.code:'unreachable');

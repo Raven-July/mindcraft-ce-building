@@ -72,6 +72,7 @@ export function getFullState(agent) {
             directive: agent.agentSystem?.currentDirective || null,
             lastOutcome: agent.agentSystem?.lastDirective?.outcome || null,
             goals: agent.agentSystem?.brain.goals.listGoals() || [],
+            tasks: agent.agentSystem?.ledger?.toJSON() || [],
             decisions: agent.decisions?.snapshot(),
             usage: agent.prompter.usage?.snapshot(),
         },

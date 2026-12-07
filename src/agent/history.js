@@ -32,7 +32,19 @@ export class History {
 
     async summarizeMemories(turns) {
         console.log("Storing memories...");
-        this.memory = await this.agent.prompter.promptMemSaving(turns);
+        let summary;
+        try { summary = await this.agent.prompter.promptMemSaving(turns); }
+        catch (error) {
+            console.warn('Memory summary failed; keeping the previous summary:', error.message);
+            return;
+        }
+        // Several providers report a network failure as ordinary text. Never
+        // replace durable memory with that error; the raw turns are archived.
+        if (typeof summary !== 'string' || !summary.trim() || summary.trim() === 'My brain disconnected, try again.') {
+            console.warn('Memory summary unavailable; keeping the previous summary.');
+            return;
+        }
+        this.memory = summary;
 
         if (this.memory.length > 500) {
             this.memory = this.memory.slice(0, 500);

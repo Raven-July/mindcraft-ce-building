@@ -18,9 +18,9 @@ const orientation = [
 
 function validateOrientation(targetX, targetY, targetZ, yaw, pitch) {
     const targets = [targetX, targetY, targetZ];
-    if (targets.some(v => v !== undefined) && targets.some(v => v === undefined)) throw new Error('Specify all three target coordinates.');
-    if (targets[0] !== undefined && (yaw !== undefined || pitch !== undefined)) throw new Error('Target coordinates and yaw/pitch are mutually exclusive.');
-    if ((yaw === undefined) !== (pitch === undefined)) throw new Error('Specify both yaw and pitch.');
+    if (targets.some(v => v !== undefined) && targets.some(v => v === undefined)) throw new Error('Specify all three target coordinates: targetX, targetY and targetZ.');
+    if (targets[0] !== undefined && (yaw !== undefined || pitch !== undefined)) throw new Error('Target coordinates and yaw/pitch are mutually exclusive. Retry with targetX, targetY and targetZ only, or with both yaw and pitch only.');
+    if ((yaw === undefined) !== (pitch === undefined)) throw new Error('Specify both yaw and pitch, or omit both to keep the current view.');
     if (pitch !== undefined && Math.abs(pitch) > Math.PI / 2) throw new Error('Pitch must be between -pi/2 and pi/2 radians.');
 }
 
@@ -44,7 +44,7 @@ async function capture(agent, targetX, targetY, targetZ, yaw, pitch, requestedPo
 }
 
 class ObservePosition extends BaseTool {
-    constructor() { super('observePosition', 'Capture the actual first-person RGB view from the bot position, including after a separate move. Provide targetX, targetY and targetZ to look at a world position before capturing, or omit orientation to capture the current view. The image enters the model context when native vision is configured.', orientation); }
+    constructor() { super('observePosition', 'Capture the first-person view from the bot position. Use to assess visible appearance, surroundings, spatial layout or obstructions; use block inspection for exact block states. Provide all of targetX, targetY and targetZ, or both yaw and pitch, or omit orientation; never combine them. The image enters the model context when native vision is configured.', orientation); }
     async execute(agent, ...args) {
         validateOrientation(...args);
         return await agent.actions.runAction('action:observePosition', () => capture(agent, ...args), {timeout: 0.6});
@@ -52,7 +52,7 @@ class ObservePosition extends BaseTool {
 }
 
 class ObserveFrom extends BaseTool {
-    constructor() { super('observeFrom', 'Move to a world coordinate and capture a first-person RGB view. Auto flies in creative, otherwise walks without changing blocks. Explicit scaffold builds and removes a temporary pillar from suitable inventory blocks in survival at the current column; stand there first. Optionally choose scaffoldBlock. On interruption call cleanupObservationScaffold.',
+    constructor() { super('observeFrom', 'Move to a viewpoint and capture a first-person view for visible appearance, layout or obstructions. Use block inspection for exact states. Provide all target coordinates or both yaw and pitch, never both. Auto flies in creative, otherwise walks without changing blocks. If blocked, choose another viewpoint or move separately and use observePosition. Explicit scaffold builds and removes a temporary pillar from suitable inventory blocks in survival at the current column; stand there first. Optionally choose scaffoldBlock. On interruption call cleanupObservationScaffold.',
         [number('x','Destination X.',true), number('y','Destination Y.',true), number('z','Destination Z.',true), ...orientation,
             number('closeness','Maximum distance from destination, 0.5 to 8 blocks (default 2).'), number('timeoutMs','Movement timeout in milliseconds, 1000 to 120000 (default 30000).'),
             new Property('movement','Movement strategy: auto (default), walk, fly (creative only), or scaffold (survival pillar at current column).','string'),

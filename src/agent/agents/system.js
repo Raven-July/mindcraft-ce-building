@@ -7,23 +7,33 @@ import { MessageQueue } from '../message_queue.js';
 import settings from '../settings.js';
 import { getToolDefinitions } from '../commands/tool_registry.js';
 import { responseProblem } from '../user_messages.js';
+import { TaskLedger } from './task_ledger.js';
+import { Mailbox } from './mailbox.js';
+import convoManager from '../conversation.js';
 
-const near = (a,b) => {
-    const tokens=s=>new Set(String(s).toLowerCase().split(/\W+/).filter(w=>w.length>2));
-    const x=tokens(a),y=tokens(b);
-    return x.size&&y.size?[...x].filter(w=>y.has(w)).length/Math.max(x.size,y.size)>=0.8:a===b;
-};
+const sameObjective = (a,b) => String(a).trim().replace(/\s+/gu,' ').toLocaleLowerCase() ===
+    String(b).trim().replace(/\s+/gu,' ').toLocaleLowerCase();
 export class AgentSystem {
-    constructor(agent,{now=Date.now}={}) {
+    constructor(agent,{now=Date.now,random=Math.random}={}) {
         this.agent=agent;this.now=now;this.queue=new MessageQueue();this.brain=new BrainAgent(agent,this.queue);
+        this.ledger=new TaskLedger(now);
+        this.mailbox=new Mailbox(now);
         this.rp=new RPAgent(agent);this.task=new TaskAgent(agent,this.queue);agent.taskAgent=this.task;
         this.pending=Promise.resolve();this.activeTask=null;this.generation=0;this.currentDirective=null;this.lastDirective=null;
         this.ready=false;this.lastCheck=now();this.retasks=0;this.lastFingerprint='';this.lastSaid=null;
+        this.lastIdleCheck=now();this.autonomyPaused=false;
+        // Stagger the first check without delaying startup or incoming messages.
+        this.botMessageTimes=new Map();this.outbox=[];this.outboxFlushing=null;this.outboxRetryAt=new Map();
+        this.lastSocialCheck=now()+Math.floor(random()*30000);this.socialGeneration=0;this.socialPending=null;this.socialCheckSequence=0;
     }
     cancelTask() {
+        this.autonomyPaused=true;
         this.generation++;this.task.cancelTask();this.queue.clear();clearTimeout(this.wakeTimer);this.wakeTimer=null;
-        this.agent.prompter?.cancelPending?.();this.pendingWake=null;
-        if(this.currentDirective) this.lastDirective={...this.currentDirective,outcome:'stopped'};
+        this.agent.prompter?.cancelPending?.();this.pendingWake=null;this.socialPending=null;
+        if(this.currentDirective) {
+            this.lastDirective={...this.currentDirective,outcome:'stopped'};
+            if(this.currentDirective.taskId && this.ledger.get(this.currentDirective.taskId)) this.ledger.update(this.currentDirective.taskId,{status:'cancelled'});
+        }
         this.currentDirective=null;
     }
     async recordWorldEvent(note) {
@@ -31,13 +41,15 @@ export class AgentSystem {
         await this.agent.history.add('system', note);
         await this.agent.history.save();
     }
-    handleMessage(source,message,shouldInterrupt=()=>false,maxResponses=settings.agent_max_steps??50) {
+    handleMessage(source,message,shouldInterrupt=()=>false,maxResponses=settings.agent_max_steps??50,prepareMessage=null) {
         if(maxResponses<=0) return Promise.resolve(false);
         const addressed=message.trim().replace(new RegExp(`^${String(this.agent.name).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}[, ]+`,'i'),'');
         if(/^(?:stop|cancel|stop it|cancel that|stop now)[.!\s]*$/i.test(addressed)) {
             this.cancelTask();
+            this.autonomyPaused=true;
             return Promise.resolve(this.agent.actions?.stop()).then(async()=>{await this.say(source,'Stopped.');return true;});
         }
+        if(!['system',this.agent.name,'ADMIN'].includes(source)) {this.autonomyPaused=false;this.lastIdleCheck=this.now();}
         // A single-agent tool loop can run for many steps. Deliver new player
         // messages into that loop instead of waiting for the entire task to end.
         if (!this.agent.prompter.use_brain && this.task.is_running && this.task.requestRole === 'conversation' &&
@@ -49,6 +61,10 @@ export class AgentSystem {
         const interrupted=()=>generation!==this.generation||shouldInterrupt();
         const operation=this.pending.then(async()=>{
             if(interrupted()) return false;
+            if(prepareMessage) {
+                message=await prepareMessage();
+                if(!message||interrupted()) return false;
+            }
             const supervision = message.startsWith('[Supervision event]');
             if (!supervision) {
                 this.retasks = 0;
@@ -106,6 +122,7 @@ export class AgentSystem {
         const decision=await this.brain.processRequest(source,message);
         if(interrupted()||!decision) return false;
         if(decision.operations) {
+            if(this.agent.diagnostic) await this.agent.diagnostic('Brain',`Decision: ${decision.operations.map(call=>call.name).join(', ')}${decision.text ? ` — ${decision.text}` : ''}`);
             let errorText='',terminal=false;
             for(const call of decision.operations) {
                 if(interrupted()) {this.brain.recordToolResult(call,'Cancelled before execution.');continue;}
@@ -113,7 +130,7 @@ export class AgentSystem {
                 let result;
                 try {
                     result=await this.apply(call,source,interrupted);
-                    if(['directTask','injectNote','stopTask','say','wait'].includes(call.name)) terminal=true;
+                    if(['directTask','injectNote','stopTask','say','messagePlayer','wait'].includes(call.name)) terminal=true;
                 } catch(error) {result=`Error: ${error.message}`;errorText=result;}
                 this.brain.recordToolResult(call,result);
             }
@@ -144,16 +161,46 @@ export class AgentSystem {
         if(!definition) throw new Error(`Unknown Brain tool '${call.name}'`);
         validateArguments(definition,a);
         if(['addGoal','completeGoal','removeGoal'].includes(call.name)) return this.brain.applyGoalCall(call);
+        if(call.name==='planTask') {
+            const parentId=a.parent_task_id||undefined;
+            if(parentId&&!this.ledger.get(parentId)) throw new Error(`Unknown parent task: ${parentId}`);
+            const parent=parentId&&this.ledger.get(parentId);
+            if(parent&&['completed','cancelled'].includes(parent.status)) throw new Error('Cannot add a child to a closed task; reopen it or create a separate task.');
+            const assignee=a.assignee?.trim()||this.agent.name;
+            const existing=this.ledger.items.find(item=>item.status==='planned'&&sameObjective(item.objective,a.objective)&&(item.assignee||this.agent.name).toLowerCase()===assignee.toLowerCase()&&(item.parentId||undefined)===parentId);
+            return JSON.stringify(existing||this.ledger.add(a.objective,{source,assignee,goal:a.goal||'',location:a.location||'',...(parentId?{parentId}:{})}));
+        }
+        if(call.name==='updateTask') {
+            const item=this.ledger.get(a.id);
+            if(!item) throw new Error(`Unknown task: ${a.id}`);
+            const other=item.assignee&&item.assignee.toLowerCase()!==this.agent.name.toLowerCase();
+            if(other&&a.status) throw new Error('Another person’s task status is a report, not your executor status; use reported_status from that person.');
+            if(a.reported_status&&(!other||source.toLowerCase()!==item.assignee.toLowerCase())) throw new Error('Only the assignee can directly report their task status.');
+            if(a.status==='running'&&this.currentDirective?.taskId!==item.id) throw new Error('Only the executor can mark its active task running; use directTask.');
+            if(this.currentDirective?.taskId===item.id&&a.status&&a.status!=='running') throw new Error('The executor controls the active task status.');
+            if((a.status==='completed'||a.reported_status==='completed')&&!a.evidence?.trim()) throw new Error('Completion requires evidence');
+            return JSON.stringify(this.ledger.update(a.id,{...a,...(a.reported_status?{reportedStatus:a.reported_status,reportedBy:source}:{})}));
+        }
         if(call.name==='say') {
             if(typeof a.message!=='string') throw new Error('say requires message');
-            await this.say(source,a.message,true);return 'Message delivered.';
+            if(source==='system'||source===this.agent.name) {await this.say(source,a.message);return 'Diagnostic recorded.';}
+            if(this.agent.prompter.profile?.use_rp_agent!==false) {
+                const recent=this.mailbox.forPeer(source).filter(m=>m.direction==='in').at(-1);
+                const reply=await this.rp.respond(source,recent?.text||a.message,{reply:a.message});
+                if(reply&&!interrupted()) {const sent=await this.say(source,reply);return sent==='queued'?'Reply queued for delivery.':sent?'Reply delivered.':'No reply sent.';}
+                return 'No reply sent.';
+            }
+            const sent=await this.say(source,a.message);return sent==='queued'?'Message queued for delivery.':sent?'Message delivered.':'No message sent.';
+        }
+        if(call.name==='messagePlayer') {
+            if(!this.agent.bot?.players?.[a.player]) throw new Error(`Player ${a.player} is not online`);
+            const sent=await this.say(a.player,a.message,true);return sent==='queued'?'Private message queued for delivery.':sent?'Private message sent.':'Message was not sent.';
         }
         if(call.name==='wait') return 'Waiting for relevant events.';
-        if(call.name==='stopTask') {this.task.cancelTask();await this.agent.actions.stop();this.currentDirective=null;return 'Task stopped.';}
+        if(call.name==='stopTask') {this.task.cancelTask();await this.agent.actions.stop();if(this.currentDirective?.taskId) this.ledger.update(this.currentDirective.taskId,{status:'cancelled'});this.currentDirective=null;return 'Task stopped.';}
         if(call.name==='injectNote') {
             if(typeof a.note!=='string') throw new Error('injectNote requires a note');
-            if(!this.activeTask&&this.lastDirective?.outcome!=='stopped'&&this.lastDirective)
-                return await this.startDirective({...this.lastDirective,objective:this.lastDirective.objective,briefing:a.note},source,interrupted);
+            if(!this.activeTask||!this.currentDirective) throw new Error('No task is running; assign a task instead.');
             this.queue.enqueue({source,message:a.note,type:'context'});return 'Context queued without replacing work.';
         }
         if(call.name==='directTask') return await this.startDirective(a,source,interrupted);
@@ -161,13 +208,23 @@ export class AgentSystem {
     }
     async startDirective(args,source,interrupted=()=>false) {
         if(typeof args.objective!=='string'||!args.objective.trim()) throw new Error('directTask requires an objective');
+        if(args.task_id&&args.parent_task_id) throw new Error('Specify task_id or parent_task_id, not both');
+        const selected=args.task_id?this.ledger.get(args.task_id):null;
+        if(args.task_id&&!selected) throw new Error(`Unknown task: ${args.task_id}`);
+        if(args.parent_task_id&&!this.ledger.get(args.parent_task_id)) throw new Error(`Unknown parent task: ${args.parent_task_id}`);
+        if(args.parent_task_id&&['completed','cancelled'].includes(this.ledger.get(args.parent_task_id).status)) throw new Error('Cannot add a child to a closed task.');
+        if(selected?.assignee&&selected.assignee.toLowerCase()!==this.agent.name.toLowerCase()) throw new Error('Cannot execute another person’s task record.');
+        if(selected&&!['planned','paused','blocked'].includes(selected.status)&&
+            !(selected.status==='running'&&this.currentDirective?.taskId===selected.id))
+            throw new Error(`Task ${selected.id} is ${selected.status}; explicitly reopen it before assigning work`);
         if(args.tools!==undefined) {
             const available=new Set(getToolDefinitions(this.agent).map(t=>t.function.name));
             if(!Array.isArray(args.tools)||args.tools.some(name=>typeof name!=='string'||!available.has(name)))
                 throw new Error(`Tool grants require exact available names. Available: ${[...available].join(', ')}`);
         }
         // A correction while the same action runs is context, not a fresh task.
-        if(this.activeTask&&!this.task.cancelJob&&!args.replace&&this.currentDirective&&near(this.currentDirective.objective,args.objective)) {
+        if(this.activeTask&&!this.task.cancelJob&&!args.replace&&this.currentDirective&&
+            (args.task_id ? this.currentDirective.taskId===args.task_id : sameObjective(this.currentDirective.objective,args.objective))) {
             this.queue.enqueue({source,message:[args.objective,args.briefing,args.constraints].filter(Boolean).join('\n'),type:'context'});
             return 'Updated the active task without restarting it.';
         }
@@ -177,11 +234,13 @@ export class AgentSystem {
                 this.queue.enqueue({source,message:args.briefing||args.objective,type:'context'});
                 return 'Task is running; context queued. Set replace=true to change objectives.';
             }
-            this.task.cancelTask();await this.agent.actions.stop();await this.activeTask;this.queue.clear();
+            this.task.cancelTask();
+            if(this.currentDirective?.taskId) this.ledger.update(this.currentDirective.taskId,{status:'paused',progress:'Replaced by another directive.'});
+            await this.agent.actions.stop();await this.activeTask;this.queue.clear();
         }
         if(interrupted()) return false;
         const fingerprint=this.fingerprint();
-        if(this.lastDirective&&near(this.lastDirective.objective,args.objective)&&fingerprint===this.lastFingerprint) this.retasks++;
+        if(this.lastDirective&&sameObjective(this.lastDirective.objective,args.objective)&&fingerprint===this.lastFingerprint) this.retasks++;
         else this.retasks=0;
         this.lastFingerprint=fingerprint;
         if(this.retasks>=3) {
@@ -192,6 +251,10 @@ export class AgentSystem {
         this.agent.prompter.selectTaskModel?.(args.model||this.agent.prompter.model_selection?.default_task_model);
         const directive={id:randomUUID(),objective:args.objective,briefing:args.briefing||'',constraints:args.constraints||'',
             tools:args.tools,model:args.model||(this.agent.prompter.model_selection?.enabled?this.agent.prompter.model_selection.default_task_model:undefined),source,startedAt:this.now()};
+        const matches=this.ledger.items.filter(item=>['planned','paused','blocked'].includes(item.status)&&sameObjective(item.objective,args.objective)&&(!item.assignee||item.assignee.toLowerCase()===this.agent.name.toLowerCase())&&
+            (item.parentId||undefined)===(args.parent_task_id||undefined));
+        const record=selected||(matches.length===1?matches[0]:null)||this.ledger.add(args.objective,{source,assignee:this.agent.name,...(args.parent_task_id?{parentId:args.parent_task_id}:{})});
+        this.ledger.update(record.id,{status:'running'});directive.taskId=record.id;
         this.currentDirective=directive;this.lastCheck=this.now();
         const generation=this.generation;
         this.task.source=source;
@@ -199,6 +262,8 @@ export class AgentSystem {
             .then(async result=>{
                 if(generation!==this.generation||this.task.cancelJob||this.currentDirective?.id!==directive.id) return;
                 this.lastDirective={...directive,outcome:result.work_done?'done':result.blocked?'blocked':'paused',result};
+                this.ledger.update(directive.taskId,{status:result.work_done?'completed':result.blocked?'blocked':'paused',
+                    evidence:result.work_done?(result.chat_response||'Task reported completion without details.'):'',progress:result.chat_response||''});
                 this.currentDirective=null;this.brain.recordTaskOutcome(result);
                 if(this.agent.decisions?.enabled&&result.work_done) {
                     const goals=this.brain.goals.active().filter(g=>!g.target);
@@ -207,10 +272,11 @@ export class AgentSystem {
                 }
                 if(generation!==this.generation||this.task.cancelJob) return;
                 if(!result.work_done&&result.chat_response) await this.say(source,result.chat_response);
-                if(this.ready) this.wake(source,`Task ${this.lastDirective.outcome}: ${JSON.stringify(result)}\nRecent tools: ${JSON.stringify(this.task.lastResults)}`);
+                if(this.ready) this.wake(source,`Task ${this.lastDirective.outcome}: ${JSON.stringify(result)}\nRecent tools: ${JSON.stringify(this.task.lastResults)}\nConsider whether an online peer should receive a factual update or coordination message; use messagePlayer if useful.`);
             }).catch(async error=>{
                 if(generation!==this.generation||this.task.cancelJob) return;
                 this.lastDirective={...directive,outcome:'blocked',error:error.message};this.currentDirective=null;
+                this.ledger.update(directive.taskId,{status:'blocked',progress:error.message});
                 console.warn('Task failed:',error.stack||error);
                 await this.say(source,responseProblem(error));
                 if(this.ready) this.wake(source,`Task error: ${error.message}`);
@@ -221,10 +287,15 @@ export class AgentSystem {
         this.activeTask=active;
         return 'Task assigned.';
     }
-    wake(source,message) {
+    wake(source,message,options={}) {
         if(!this.ready||!this.agent.prompter.use_brain) return;
-        // Coalesce event bursts; the latest status is read when the wake actually runs.
-        this.pendingWake={source,message};
+        // Keep event parts separate so a stale social check cannot discard a task event.
+        const part={message,...options};
+        if(this.pendingWake) {
+            this.pendingWake.parts ||= [{message:this.pendingWake.message}];
+            this.pendingWake.message += `\n${message}`;this.pendingWake.parts.push(part);
+        }
+        else this.pendingWake={source,message,parts:[part]};
         if(this.wakeTimer) return;
         this.wakeTimer=setTimeout(()=>{this.wakeTimer=null;this.flushWake().catch(error=>console.warn('Brain wake:',error.message));},250);
         this.wakeTimer.unref?.();
@@ -233,37 +304,115 @@ export class AgentSystem {
         const event=this.pendingWake;this.pendingWake=null;
         if(!event||!this.ready) return;
         const generation=this.generation;
-        if(event.message.startsWith('Periodic status:')&&this.agent.decisions?.enabled&&this.currentDirective) {
+        if(event.message.startsWith('Periodic status:')&&!event.message.includes('[Social check]')&&this.agent.decisions?.enabled&&this.currentDirective) {
             const status=await this.agent.decisions.taskStatus(this.currentDirective.objective,this.task.lastResults);
             if(generation!==this.generation) return;
             if(status==='continue'&&(this.gatedChecks||0)<3) {this.gatedChecks=(this.gatedChecks||0)+1;return;}
             this.gatedChecks=0;
         }
-        await this.handleMessage(event.source,`[Supervision event] ${event.message}`,()=>false,1);
+        const parts=event.parts||[{message:event.message}];
+        const socialCheckId=parts.find(part=>part.socialCheckId!==undefined)?.socialCheckId;
+        try {
+            await this.handleMessage(event.source,`[Supervision event] ${event.message}`,()=>false,1,async()=>{
+                const valid=parts.filter(part=>part.socialGeneration===undefined||
+                    (!this.autonomyPaused&&part.socialGeneration===this.socialGeneration));
+                if(!valid.length) return null;
+                if(valid.some(part=>part.socialGeneration!==undefined)) {
+                    this.lastSocialCheck=this.now();
+                    await this.agent.diagnostic?.('Brain','Social check: considering whether to contact an online peer.');
+                }
+                return `[Supervision event] ${valid.map(part=>part.message).join('\n')}`;
+            });
+        } finally {if(socialCheckId!==undefined&&this.socialPending===socialCheckId) this.socialPending=null;}
     }
     tick() {
-        if(!this.ready||!this.agent.prompter.use_brain||!this.currentDirective) return;
+        if(!this.ready) return;
+        if(!this.autonomyPaused&&this.outbox.length) void this.flushOutbox().catch(error=>console.warn('Outbox:',error.message));
+        if(!this.agent.prompter.use_brain) return;
+        const socialSeconds=this.agent.prompter.profile?.brain_social_check_seconds??settings.brain_social_check_seconds??90;
+        if(!this.autonomyPaused&&!this.socialPending&&socialSeconds>0&&this.now()-this.lastSocialCheck>=socialSeconds*1000) {
+            this.lastSocialCheck=this.now();
+            const peers=convoManager.getInGameAgents().filter(name=>name!==this.agent.name&&this.agent.bot?.players?.[name]);
+            if(peers.length) {
+                const recent=peers.map(peer=>({peer,messages:this.mailbox.forPeer(peer).slice(-3).map(({direction,text})=>({direction,text}))}));
+                const work=this.currentDirective ? `Current work: ${this.currentDirective.objective}. Action: ${this.agent.actions.currentActionLabel||'awaiting Task response'}. Progress: ${this.agent.actions.progress?.message||'no new progress reported'}. Recent tool results: ${JSON.stringify(this.task.lastResults||[]).slice(-2000)}.` : 'No task is currently running.';
+                const socialCheckId=++this.socialCheckSequence;
+                this.socialPending=socialCheckId;
+                this.wake('system',`[Social check] Online peers: ${peers.join(', ')}. ${work} Recent peer messages: ${JSON.stringify(recent).slice(-2000)}. Consider a natural message, question, shared idea, or coordination with a peer using messagePlayer. Respect any instruction to wait or stay; avoid repetition and invented facts. You may wait.`,{socialGeneration:this.socialGeneration,socialCheckId});
+            }
+        }
+        if(!this.currentDirective) {
+            const idleSeconds=this.agent.prompter.profile?.brain_idle_seconds??settings.brain_idle_seconds??0;
+            if(!this.autonomyPaused && !this.activeTask && idleSeconds>0 && this.now()-this.lastIdleCheck>=idleSeconds*1000) {
+                this.lastIdleCheck=this.now();
+                this.wake('system','Idle reflection: Review outstanding tasks, commitments, recent events and the world before choosing a useful next step. You may wait. To contact someone use messagePlayer; never claim work is done without evidence.');
+            }
+            return;
+        }
         const seconds=this.agent.prompter.profile?.brain_check_in_seconds??settings.brain_check_in_seconds??60;
         if(seconds<=0||this.now()-this.lastCheck<seconds*1000) return;
         this.lastCheck=this.now();
         this.wake(this.currentDirective.source,`Periodic status: ${this.agent.actions.currentActionLabel||'awaiting Task response'}. ${this.agent.actions.progress?.message||''}`);
     }
     async reply(source,message,decision,interrupted) {
-        const reply=decision.reply||await this.rp.respond(source,message,decision);
+        const reply=this.agent.prompter.profile?.use_rp_agent===false ? decision.reply : await this.rp.respond(source,message,decision);
         if(reply&&!interrupted()) {await this.say(source,reply);await this.agent.history.save();}
     }
     async say(source,text,transform=false) {
-        if(!text?.trim()) return;
+        if(!text?.trim()||this.agent.shut_up) return false;
+        if(source==='system'||source===this.agent.name) {await this.agent.diagnostic?.('Brain',text);return;}
         const generation=this.generation;
-        if(this.lastSaid?.source===source&&this.lastSaid.text===text&&this.now()-this.lastSaid.at<10000) return;
+        if(this.lastSaid?.source===source&&this.lastSaid.text===text&&this.now()-this.lastSaid.at<10000) return false;
         if(transform&&this.agent.prompter.profile?.use_rp_agent!==false) text=await this.rp.transform(text,source);
-        if(generation!==this.generation) return;
+        if(generation!==this.generation) return false;
+        if(convoManager.isOtherAgent(source)) {
+            if(this.outbox.length>=100) {await this.agent.diagnostic?.('RP','Outgoing message queue is full.');return false;}
+            const message={id:randomUUID(),source,text,createdAt:this.now()};
+            this.outbox.push(message);
+            await this.agent.history?.save();
+            await this.flushOutbox();
+            if(this.outbox.some(entry=>entry.id===message.id)) {
+                await this.agent.diagnostic?.('RP',`Message to ${source} queued for delivery.`);
+                return 'queued';
+            }
+            return true;
+        }
+        return await this.deliverMessage(source,text);
+    }
+    async deliverMessage(source,text) {
+        const delivered=await this.agent.routeResponse(source,text);
+        if(delivered===false) return false;
+        this.lastSocialCheck=this.now();this.socialGeneration++;
         this.lastSaid={source,text,at:this.now()};
         try {await this.agent.history?.add(this.agent.name,text);} catch(error) {console.warn('Reply history:',error.message);}
-        await this.agent.routeResponse(source,text);
+        return true;
+    }
+    async flushOutbox() {
+        if(this.outboxFlushing) return this.outboxFlushing;
+        const flush=async()=>{
+            if(this.autonomyPaused||this.agent.shut_up) return;
+            const attempted=new Set();
+            for(const message of [...this.outbox]) {
+                if(this.autonomyPaused||attempted.has(message.source)) continue;
+                attempted.add(message.source);
+                if(this.agent.bot?.players&&!this.agent.bot.players[message.source]) continue;
+                const now=this.now();
+                if(now<(this.outboxRetryAt.get(message.source)||0)) continue;
+                const recent=(this.botMessageTimes.get(message.source)||[]).filter(at=>now-at<120000);
+                if(recent.length>=4||(recent.length&&now-recent.at(-1)<15000)) continue;
+                try {if(!await this.deliverMessage(message.source,message.text)) continue;}
+                catch(error) {this.outboxRetryAt.set(message.source,this.now()+5000);console.warn(`Message to ${message.source} remains queued:`,error.message);continue;}
+                this.outboxRetryAt.delete(message.source);
+                this.botMessageTimes.set(message.source,[...recent,this.now()]);
+                this.outbox=this.outbox.filter(entry=>entry.id!==message.id);
+                await this.agent.history?.save();
+            }
+        };
+        this.outboxFlushing=flush();
+        try {await this.outboxFlushing;} finally {this.outboxFlushing=null;}
     }
     fingerprint() {return JSON.stringify(this.agent.bot?.inventory?.items()?.map(i=>[i.name,i.count])||[]);}
-    snapshot() {return {version:1,goals:this.brain.goals.toJSON(),notes:this.rp.playerNotes,locations:this.agent.memory_bank?.getJson?.(),
+    snapshot() {return {version:1,goals:this.brain.goals.toJSON(),tasks:this.ledger.toJSON(),mailbox:this.mailbox.toJSON(),outbox:structuredClone(this.outbox),botMessageTimes:[...this.botMessageTimes],notes:this.rp.playerNotes,locations:this.agent.memory_bank?.getJson?.(),
         directive:this.currentDirective,lastDirective:this.lastDirective,observationScaffold:this.agent.observationScaffold,scope:this.scope()};}
     scope() {return `${settings.host}:${settings.port}/${settings.world_id||this.agent.bot?.worldIdentity||'unknown'}/${this.agent.bot?.game?.dimension||'unknown'}`;}
     restore(state, turns = []) {
@@ -279,13 +428,19 @@ export class AgentSystem {
         this.ready=true;
         if(this.saved) {
             this.brain.goals.restore(this.saved.goals);
+            this.mailbox.restore(this.saved.mailbox);
+            this.outbox=Array.isArray(this.saved.outbox)?this.saved.outbox.filter(m=>m&&typeof m.id==='string'&&typeof m.source==='string'&&typeof m.text==='string'):[];
+            this.botMessageTimes=new Map(Array.isArray(this.saved.botMessageTimes)?this.saved.botMessageTimes:[]);
+            if(this.saved.scope===this.scope()) {
+                this.ledger.restore(this.saved.tasks);
+            }
             this.rp.playerNotes=Object.assign(Object.create(null),this.saved.notes||{});
             if(this.saved.scope===this.scope()&&this.saved.locations) this.agent.memory_bank?.loadJson?.(this.saved.locations);
             if(this.saved.scope===this.scope()&&this.saved.observationScaffold?.blocks?.length)
                 this.agent.observationScaffold=this.saved.observationScaffold;
             if(this.saved.scope===this.scope()&&this.saved.directive) {
                 this.lastDirective={...this.saved.directive,outcome:'paused'};
-                this.wake(this.saved.directive.source,`Restarted. Reassess this saved objective against fresh world state before resuming: ${this.saved.directive.objective}`);
+                this.wake(this.saved.directive.source,`Restarted. The interrupted task is paused (task id: ${this.saved.directive.taskId||'unknown'}). Reassess it against fresh world state before resuming; use this task_id if continuing the same work: ${this.saved.directive.objective}`);
             }
             this.saved=null;
         }

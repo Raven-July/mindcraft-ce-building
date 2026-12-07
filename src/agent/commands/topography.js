@@ -526,7 +526,7 @@ export const topographyList = [
         name: '!overview',
         description: 'Big-picture summary of everything you have seen beyond your immediate surroundings: far water, high ground, built areas and terrain by direction. Use it for questions about places that are far away or that you saw earlier.',
         params: {
-            'radius': { type: 'int', description: 'Radius in blocks around you.', domain: [256, 4097, '[)'] }
+            'radius': { type: 'int', description: 'Radius in blocks around you, from 256 to 4096. For nearby areas use area_composition instead.', domain: [256, 4097, '[)'] }
         },
         perform: function (agent, radius) {
             const position = agent?.bot?.entity?.position;

@@ -56,6 +56,10 @@ const settings = {
 
     // Brain checks active work at this interval; it does not poll when idle. 0 disables timed checks.
     "brain_check_in_seconds": 60,
+    // Consider peer communication after this many seconds; 0 disables it.
+    "brain_social_check_seconds": 90,
+    // Idle Brain reflection interval in seconds; 0 disables autonomous reflection.
+    "brain_idle_seconds": 300,
     // Maximum wait for a native model response before the request is stopped.
     "request_timeout_seconds": 120,
 
@@ -121,7 +125,7 @@ const settings = {
     // if set to "system" it will use basic system text-to-speech. 
     // Works on windows and mac, but linux requires you to install the espeak package through your package manager eg: `apt install espeak` `pacman -S espeak`.
 
-    "chat_ingame": true, // bot responses are shown in minecraft chat
+    "chat_ingame": true, // show public chat and diagnostic output in Minecraft; private whispers are unaffected
     "language": "en", // translate to/from this language. Supports these language names: https://cloud.google.com/translate/docs/languages
     "render_bot_view": false, // show bot's view in browser at localhost:3000, 3001...
 
@@ -144,7 +148,7 @@ const settings = {
     "max_commands": -1, // max number of commands that can be used in consecutive responses. -1 for no limit
     "show_command_syntax": "full", // "full", "shortened", or "none"
     "narrate_behavior": true, // chat simple automatic actions ('Picking up item!')
-    "chat_bot_messages": true, // publicly chat messages to other bots
+    "chat_bot_messages": true, // mirror outgoing bot-to-bot whispers to diagnostics (Minecraft public chat requires chat_ingame)
 
     "spawn_timeout": 30, // num seconds allowed for the bot to spawn before throwing error. Increase when spawning takes a while.
     "block_place_delay": 0, // delay between placing blocks (ms) if using newAction. helps avoid bot being kicked by anti-cheat mechanisms on servers.

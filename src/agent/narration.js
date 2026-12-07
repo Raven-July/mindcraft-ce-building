@@ -22,8 +22,9 @@ export function narrationInstructions(profile) {
 }
 
 export class ToolNarrator {
-    constructor(agent, source, {now = Date.now, interval = 1000} = {}) {
+    constructor(agent, source, {now = Date.now, interval = 1000, diagnostic = false} = {}) {
         this.agent=agent;this.source=source;this.now=now;
+        this.diagnostic=diagnostic;
         Object.assign(this,narrationConfig(agent.prompter?.profile));
         this.closed=false;this.count=0;this.lastAt=now();this.queue=Promise.resolve();
         this.progress='';this.activeCall=null;this.announced=false;this.pendingText='';this.thinking=false;
@@ -36,7 +37,10 @@ export class ToolNarrator {
     async send(text) {
         if(this.closed||!text?.trim()) return;
         this.lastAt=this.now();this.count=0;
-        const pending=this.queue.then(async()=>{if(!this.closed) await this.agent.routeResponse(this.source,text.trim());});
+        const pending=this.queue.then(async()=>{if(!this.closed) {
+            if(this.diagnostic && this.agent.diagnostic) await this.agent.diagnostic('Task',text.trim());
+            else await this.agent.routeResponse(this.source,text.trim());
+        }});
         this.queue=pending.catch(()=>{});
         await pending;
     }
@@ -62,14 +66,16 @@ export class ToolNarrator {
             const important=result.status==='blocked'||attempts>=2;
             const last=this.reportedProblems.get(key);
             if((important||(this.mode==='periodic'&&this.due()))&&(last===undefined||this.now()-last>=60000)) {
-                await this.send(problemMessage(result,call));this.reportedProblems.set(key,this.now());
+                const message=this.diagnostic && call?.name && result.text
+                    ? `${call.name}: ${result.text}` : problemMessage(result,call);
+                await this.send(message);this.reportedProblems.set(key,this.now());
             }
             this.pendingText='';
             return;
         }
         if(result.status==='cancelled') return;
         for(const failed of this.failures.keys()) if(failed.startsWith(`${call?.name}:`)) {
-            this.failures.delete(failed);this.reportedProblems.delete(failed);
+            this.failures.delete(failed);
         }
         if(this.mode==='periodic'&&this.due()) {
             await this.send(this.pendingText||actionMessage(call,{complete:true,result}));this.pendingText='';

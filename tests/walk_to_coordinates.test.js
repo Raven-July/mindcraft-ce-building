@@ -27,6 +27,7 @@ test('walking uses safe collision-aware pathfinding in cheat mode and verifies t
     const args={x:2,y:65,z:3};
     const result=await executeTool(f.agent,'walkToCoordinates',args);
     assert.equal(result.status,'ok'); assert.match(result.text,/"reached":true/);
+    assert.match(result.text,/block orientation and design were not verified/);
     const m=f.getSelected();assert.equal(m.canDig,false);assert.equal(m.allow1by1towers,false);
     assert.deepEqual(m.scafoldingBlocks,[]);assert.equal(m.canOpenDoors,true);
     assert.equal(f.bot.pathfinder.movements,f.old);

@@ -56,6 +56,19 @@ test('recoverable placement failures respect cadence and repeated failures are e
     }
     assert.deepEqual(said.map(s=>s[1]),["I couldn't put a torch in that spot."]);narrator.close();
 });
+test('diagnostics explain repeated tool errors without restarting the cooldown after a successful call',async()=>{
+    let now=0;const messages=[];
+    const agent={bot:new EventEmitter(),prompter:{profile:{tool_narration:'none'}},diagnostic:(role,text)=>messages.push([role,text])};
+    const narrator=new ToolNarrator(agent,'Player',{now:()=>now,interval:0,diagnostic:true});
+    const query={name:'topography',arguments:{x2:'-869'}};
+    const failure={status:'failed',code:'error',text:"Param 'x2' must be of type integer"};
+    await narrator.afterTool(failure,query);await narrator.afterTool(failure,query);
+    await narrator.afterTool({status:'ok',text:'ok'},query);
+    await narrator.afterTool(failure,query);await narrator.afterTool(failure,query);
+    assert.deepEqual(messages,[['Task',"topography: Param 'x2' must be of type integer"]]);
+    now=60000;await narrator.afterTool(failure,query);assert.equal(messages.length,2);
+    narrator.close();
+});
 test('technical model narration falls back to natural progress rather than exposing mode names',async()=>{
     const {narrator,said}=setup('all');
     await narrator.assistant('torch_placing mode is on, so placeHere will spread torches at (-20, 106, 20).',{hasCalls:true});

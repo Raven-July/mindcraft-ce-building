@@ -5,6 +5,7 @@ import {mkdtempSync,readFileSync,rmSync,readdirSync} from 'node:fs';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {AgentSystem} from '../src/agent/agents/system.js';
+import convoManager from '../src/agent/conversation.js';
 import {History} from '../src/agent/history.js';
 import {Goals} from '../src/agent/goals/goals.js';
 import {getCommand} from '../src/agent/commands/index.js';
@@ -39,6 +40,82 @@ test('native Brain assigns a concrete task and Task explicitly hands completion 
     assert.equal(system.lastDirective.outcome,'done');assert.equal(system.currentDirective,null);
     assert.deepEqual(counts(),{brainCalls:1,taskCalls:1,stops:0});
     assert.equal(system.brain.message_history.at(-1).role,'tool');
+});
+test('directTask uses the planned task id despite rewording and preserves the original record',async t=>{
+    const {system}=setup(t,[],[turn(call('taskDone',{summary:'Floor checked'}))]);
+    const record=system.ledger.add('Build the second floor');
+    await system.apply(call('directTask',{task_id:record.id,objective:'Build and inspect the upper floor'}),'Player');
+    await system.activeTask;
+    assert.equal(system.ledger.items.length,1);
+    assert.equal(system.ledger.get(record.id).status,'completed');
+    assert.equal(system.ledger.get(record.id).objective,'Build the second floor');
+    assert.equal(system.lastDirective.taskId,record.id);
+    assert.equal(system.ledger.get(record.id).evidence,'Floor checked');
+});
+test('a narrower child finishes without marking its parent complete',async t=>{
+    const {system}=setup(t,[],[turn(call('taskDone',{summary:'Floor placed'}))]);
+    const parent=system.ledger.add('Build floor and roof');
+    await system.apply(call('directTask',{parent_task_id:parent.id,objective:'Build floor'}),'Player');
+    await system.activeTask;
+    const child=system.ledger.items.find(item=>item.parentId===parent.id);
+    assert.equal(child.status,'completed');assert.equal(parent.status,'planned');
+});
+test('invalid and completed task ids cannot launch or replace work',async t=>{
+    const {system}=setup(t);
+    const record=system.ledger.add('Already done',{status:'completed'});
+    await assert.rejects(system.startDirective({task_id:'missing',objective:'Do work',replace:true},'Player'),/Unknown task/);
+    await assert.rejects(system.startDirective({task_id:record.id,objective:'Redo work'},'Player'),/explicitly reopen/);
+    await assert.rejects(system.startDirective({parent_task_id:'missing',objective:'Child'},'Player'),/Unknown parent/);
+    assert.equal(system.ledger.items.length,1);assert.equal(system.activeTask,null);
+});
+test('finished work survives snapshot and is supplied to later Brain decisions',async t=>{
+    const {system,agent}=setup(t,[turn(call('directTask',{objective:'Inspect fountain'})),turn(call('wait'))],
+        [turn(call('taskDone',{summary:'Fountain basin inspected'}))]);
+    await system.handleMessage('Player','Inspect fountain');await system.activeTask;
+    const snapshot=system.snapshot();
+    assert.equal(snapshot.tasks[0].status,'completed');
+    assert.match(snapshot.tasks[0].evidence,/basin inspected/);
+    system.ledger.items=[];system.restore(snapshot);system.onSpawn();
+    await system.handleMessage('Player','What next?');
+    assert.ok(system.brain.message_history.some(m=>m.role==='user' && m.content.includes('Fountain basin inspected')));
+    assert.equal(agent.agentSystem.ledger.items.length,1);
+});
+test('a model connection failure cannot replace the previous memory summary',async t=>{
+    const {agent}=setup(t);
+    agent.prompter.promptMemSaving=()=>Promise.resolve('My brain disconnected, try again.');
+    const history=new History(agent);history.memory='Garden already completed';
+    await history.summarizeMemories([{role:'user',content:'Keep this'}]);
+    assert.equal(history.memory,'Garden already completed');
+});
+test('a thrown summary request retains memory and archives the original turns',async t=>{
+    const {agent}=setup(t);const dir=mkdtempSync(path.join(tmpdir(),'ce-summary-'));
+    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    agent.prompter.promptMemSaving=()=>Promise.reject(new Error('offline'));
+    const history=new History(agent);history.memory='Garden already completed';history.max_messages=1;
+    history.full_history_fp=path.join(dir,'history.json');writeFileSync(history.full_history_fp,'[]');
+    await history.add('Player','A new update');
+    assert.equal(history.memory,'Garden already completed');
+    assert.match(JSON.parse(readFileSync(history.full_history_fp))[0].content,/A new update/);
+});
+test('taskDone without a factual summary cannot mark a task complete',async t=>{
+    const {system}=setup(t,[],[turn(call('taskDone',{summary:''})),turn(call('taskDone',{summary:'Checked the result'}))]);
+    await system.startDirective({objective:'Check the result'},'Player');await system.activeTask;
+    assert.equal(system.ledger.items[0].status,'completed');
+    assert.equal(system.ledger.items[0].evidence,'Checked the result');
+});
+test('injectNote without running work does not restart an old directive',async t=>{
+    const {system}=setup(t);system.lastDirective={objective:'Previously completed',outcome:'done'};
+    await assert.rejects(system.apply(call('injectNote',{note:'Another idea'}),'Player'),/No task is running/);
+    assert.equal(system.activeTask,null);assert.equal(system.ledger.items.length,0);
+});
+test('idle reflection is scheduled at the configured interval and stop pauses it',async t=>{
+    const {system,agent}=setup(t);let now=0;system.now=()=>now;system.lastIdleCheck=0;system.ready=true;
+    agent.prompter.profile.brain_idle_seconds=30;
+    const wakes=[];system.wake=(...args)=>wakes.push(args);
+    now=29999;system.tick();assert.equal(wakes.length,0);
+    now=30000;system.tick();assert.equal(wakes.length,1);
+    await system.handleMessage('Player','stop');
+    now=90000;system.tick();assert.equal(wakes.length,1);
 });
 test('goal bookkeeping continues to a task handoff rather than silently leaving the bot idle',async t=>{
     const {system,counts}=setup(t,[turn(call('addGoal',{name:'logs',item:'oak_log',count:3})),turn(call('directTask',{objective:'Gather three logs'}))],
@@ -134,6 +211,14 @@ test('near-identical instructions become context while a task is running',async 
     const result=await system.startDirective({objective:'collect oak logs',briefing:'Use the tree beside me'},'Player');
     assert.match(result,/without restarting/);assert.equal(system.queue.hasItems(),true);
     finish({work_done:true});await system.activeTask;assert.equal(system.lastDirective.outcome,'done');
+});
+test('different Chinese tasks with the same coordinates are not treated as the same objective',async t=>{
+    const {system}=setup(t);let finish;
+    system.task.performTask=()=>new Promise(resolve=>{finish=resolve;});
+    await system.startDirective({objective:'建造喷泉 x=-845 z=250'},'Player');
+    const result=await system.startDirective({objective:'拆除喷泉 x=-845 z=250'},'Player');
+    assert.match(result,/Task is running/);
+    finish({work_done:false});await system.activeTask;
 });
 test('completion produces one supervision event and idle tick schedules no new requests',async t=>{
     const {system,counts}=setup(t,[turn(call('directTask',{objective:'Check'})),turn(call('say',{message:'Done.'}),call('wait'))],[turn(call('taskDone',{summary:'Checked'}))]);
@@ -240,4 +325,164 @@ test('unreadable saved memory is preserved and does not crash the bot',t=>{
     assert.equal(history.load(),null);assert.deepEqual(history.getHistory(),[]);
     const backup=readdirSync(dir).find(f=>f.startsWith('memory.json.corrupt-'));
     assert.ok(backup);assert.equal(readFileSync(path.join(dir,backup),'utf8'),'{broken');
+});
+
+
+test('task ownership distinguishes executor state from direct peer reports', async t => {
+    const {system}=setup(t);
+    const own=JSON.parse(await system.apply(call('planTask',{objective:'Gather food'}),'Player'));
+    await assert.rejects(system.apply(call('updateTask',{id:own.id,status:'running'}),'Player'),/executor/);
+    const peer=JSON.parse(await system.apply(call('planTask',{objective:'Explore',assignee:'Partner'}),'Player'));
+    await assert.rejects(system.apply(call('updateTask',{id:peer.id,status:'running'}),'Player'),/report/);
+    await assert.rejects(system.apply(call('updateTask',{id:peer.id,reported_status:'running'}),'Player'),/assignee/);
+    const reported=JSON.parse(await system.apply(call('updateTask',{id:peer.id,reported_status:'running',progress:'Searching the cave'}),'Partner'));
+    assert.equal(reported.status,'planned'); assert.equal(reported.reportedStatus,'running'); assert.equal(reported.reportedBy,'Partner');
+    await assert.rejects(system.startDirective({task_id:peer.id,objective:'Explore'},'Player'),/another person/);
+    const done=system.ledger.add('Old work',{status:'completed'});
+    await assert.rejects(system.apply(call('planTask',{objective:'Unrelated work',parent_task_id:done.id}),'Player'),/closed task/);
+});
+
+test('cooldown queues messages in order and persists them until delivery', async t => {
+    const {system,agent,said}=setup(t); let now=1000000; system.now=()=>now;
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    agent.bot.players={Partner:{}}; system.ready=true;
+    assert.equal(await system.say('Partner','First'),true);
+    assert.equal(await system.say('Partner','Second'),'queued');
+    assert.equal(await system.say('Partner','Third'),'queued');
+    assert.deepEqual(said.map(item=>item[1]),['First']);
+    const saved=system.snapshot(); assert.deepEqual(saved.outbox.map(item=>item.text),['Second','Third']);
+    system.outbox=[];system.restore(saved);system.onSpawn();
+    now+=15000;await system.flushOutbox();
+    assert.deepEqual(said.map(item=>item[1]),['First','Second']);
+    now+=15000;await system.flushOutbox();
+    assert.deepEqual(said.map(item=>item[1]),['First','Second','Third']);
+    assert.equal(system.outbox.length,0);
+});
+
+test('active work triggers an independent social check with online peers', async t => {
+    const {system,agent}=setup(t); let now=0;system.now=()=>now;system.ready=true;
+    system.currentDirective={objective:'Find food',source:'Player'};system.lastSocialCheck=0;system.lastCheck=0;
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_check_in_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    const wakes=[];system.wake=(...args)=>wakes.push(args);
+    now=29999;system.tick();assert.equal(wakes.length,0);
+    now=30000;system.tick();assert.equal(wakes.length,1);
+    assert.match(wakes[0][1],/Social check/);assert.match(wakes[0][1],/Find food/);assert.match(wakes[0][1],/Partner/);
+});
+
+
+test('offline and failed deliveries remain queued; stop pauses delivery', async t => {
+    const {system,agent,said}=setup(t); let now=1000000;system.now=()=>now;system.ready=true;
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    agent.bot.players={};
+    assert.equal(await system.say('Partner','Keep this'),'queued');
+    agent.bot.players.Partner={};
+    let attempts=0;const route=agent.routeResponse;
+    agent.routeResponse=(...args)=>{if(!attempts++) throw new Error('disconnected');return route(...args);};
+    await system.flushOutbox();assert.equal(system.outbox.length,1);
+    await system.flushOutbox();assert.equal(attempts,1);
+    system.cancelTask();now+=5000;await system.flushOutbox();assert.equal(attempts,1);
+    system.autonomyPaused=false;await system.flushOutbox();
+    assert.deepEqual(said.map(item=>item[1]),['Keep this']);assert.equal(system.outbox.length,0);
+});
+
+
+test('idle social check gives Brain the online peer and can send a proactive private message', async t => {
+    const {system,agent,said}=setup(t,[turn(call('messagePlayer',{player:'Partner',message:'Want to explore together?'}))]);
+    let now=0;system.now=()=>now;system.ready=true;system.lastSocialCheck=0;system.lastIdleCheck=0;
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    system.mailbox.add('in','Partner','There is a forest nearby.');
+    now=30000;system.tick();assert.match(system.pendingWake.message,/No task is currently running/);
+    assert.match(system.pendingWake.message,/forest nearby/);
+    clearTimeout(system.wakeTimer);system.wakeTimer=null;await system.flushWake();
+    assert.deepEqual(said,[['Partner','Want to explore together?']]);
+});
+
+test('social timer is not reset by a succession of short tasks', async t => {
+    const {system,agent}=setup(t);let now=0;system.now=()=>now;system.ready=true;system.lastSocialCheck=0;
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    system.task.performTask=()=>Promise.resolve({work_done:true,chat_response:'Done'});
+    now=20000;await system.startDirective({objective:'Check food'},'Player');await system.activeTask;
+    assert.equal(system.lastSocialCheck,0);
+    clearTimeout(system.wakeTimer);system.wakeTimer=null;system.pendingWake=null;
+    now=30000;system.tick();assert.match(system.pendingWake.message,/Social check/);
+});
+
+test('first social checks are independently staggered without delaying normal replies', async t => {
+    const first=setup(t), second=setup(t);
+    const early=new AgentSystem(first.agent,{now:()=>1000,random:()=>0});
+    const late=new AgentSystem(second.agent,{now:()=>1000,random:()=>0.5});
+    t.after(()=>{early.cancelTask();late.cancelTask();});
+    assert.equal(early.lastSocialCheck,1000);
+    assert.equal(late.lastSocialCheck,16000);
+    assert.equal(await early.say('Player','Hello'),true);
+    assert.deepEqual(first.said,[['Player','Hello']]);
+    assert.equal(late.lastSocialCheck,16000);
+});
+
+test('only actual delivery resets the social countdown and diagnostics do not', async t => {
+    const {system,agent}=setup(t);let now=0;system.now=()=>now;system.lastSocialCheck=0;system.ready=true;
+    agent.prompter.profile.brain_social_check_seconds=90;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    now=10000;assert.equal(await system.say('Partner','First'),true);assert.equal(system.lastSocialCheck,10000);
+    now=15000;assert.equal(await system.say('Partner','Second'),'queued');assert.equal(system.lastSocialCheck,10000);
+    now=20000;await system.say('system','Diagnostic');assert.equal(system.lastSocialCheck,10000);
+    now=25000;await system.flushOutbox();assert.equal(system.lastSocialCheck,25000);
+    now=114999;system.tick();assert.ok(!system.pendingWake);
+    now=115000;system.tick();assert.match(system.pendingWake.message,/Social check/);
+});
+
+test('a queued social check is discarded after a message but preserves a task event', async t => {
+    const {system,agent,counts}=setup(t,[turn(call('wait'))]);let now=0;system.now=()=>now;system.ready=true;system.lastSocialCheck=0;
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    let release;system.pending=new Promise(resolve=>{release=resolve;});
+    now=30000;system.tick();system.wake('system','Task completed: verified food supply.');
+    clearTimeout(system.wakeTimer);system.wakeTimer=null;
+    const pending=system.flushWake();
+    now=31000;await system.say('Player','A fresh update.');
+    now=100000;system.tick();assert.equal(system.pendingWake,null);
+    release();await pending;
+    assert.equal(counts().brainCalls,1);
+    const input=system.brain.message_history.find(m=>m.role==='user').content;
+    assert.match(input,/Task completed: verified food supply/);assert.doesNotMatch(input,/Social check/);
+    assert.equal(system.socialPending,null);
+});
+
+test('a social check delayed behind Brain work is skipped if a message is sent', async t => {
+    const {system,agent,counts}=setup(t);let now=0;system.now=()=>now;system.ready=true;system.lastSocialCheck=0;
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    let release;system.pending=new Promise(resolve=>{release=resolve;});
+    now=30000;system.tick();clearTimeout(system.wakeTimer);system.wakeTimer=null;
+    const pending=system.flushWake();now=31000;await system.say('Player','Hello');release();await pending;
+    assert.equal(counts().brainCalls,0);assert.equal(system.socialPending,null);
+});
+
+test('an unsent or rejected message does not reset the social timer', async t => {
+    const {system,agent}=setup(t);let now=0;system.now=()=>now;system.lastSocialCheck=0;system.ready=true;
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    agent.bot.players={Partner:{}};
+    agent.routeResponse=async()=>false;
+    now=1000;assert.equal(await system.say('Partner','Not sent'),'queued');
+    assert.equal(system.outbox.length,1);assert.equal(system.lastSocialCheck,0);
+    now=2000;assert.equal(await system.say('Player','Also not sent'),false);
+    assert.equal(system.lastSocialCheck,0);
 });

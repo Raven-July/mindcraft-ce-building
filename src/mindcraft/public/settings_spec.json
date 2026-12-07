@@ -185,12 +185,12 @@
     },
     "chat_ingame": {
         "type": "boolean",
-        "description": "Whether to show bot's chat messages in game chat",
+        "description": "Show public messages and diagnostics in Minecraft. Private whispers and dashboard output are unaffected.",
         "default": true
     },
     "chat_bot_messages": {
         "type": "boolean",
-        "description": "Whether to publicly chat messages to and from other bots",
+        "description": "Mirror outgoing bot-to-bot whispers to diagnostics; Minecraft public chat also requires chat_ingame.",
         "default": true
     },
     "render_bot_view": {
@@ -271,6 +271,16 @@
         "type": "number",
         "default": 60,
         "description": "Seconds between supervision checks during active work; zero disables timed checks."
+    },
+    "brain_social_check_seconds": {
+        "type": "number",
+        "default": 90,
+        "description": "Seconds since the last social check or sent message before considering contact; the first check is staggered by up to 30 seconds. Zero disables these checks."
+    },
+    "brain_idle_seconds": {
+        "type": "number",
+        "default": 300,
+        "description": "Seconds between idle Brain reflections; zero disables autonomous reflection."
     },
     "request_timeout_seconds": {
         "type": "number",

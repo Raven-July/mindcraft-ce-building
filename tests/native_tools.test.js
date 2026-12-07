@@ -64,6 +64,18 @@ test('structured execution rejects malformed, unknown, disabled and out-of-range
     await assert.rejects(executeTool(agent, 'constructor'), /not found/);
     assert.equal(received.length, 1);
 });
+test('topography accepts exact integer coordinate strings but rejects ambiguous values',async t=>{
+    setSettings({cartography_enabled:true});
+    const command=getCommand('!topography'), original=command.perform, received=[];
+    command.perform=(...args)=>{received.push(args);return 'ok';};
+    t.after(()=>{command.perform=original;});
+    const agent={};
+    await executeTool(agent,'topography',{x1:-859,z1:366,x2:'-869',z2:366});
+    assert.deepEqual(received,[[agent,-859,366,-869,366]]);
+    for(const x2 of ['-869.5','-869foo','', '9007199254740992'])
+        await assert.rejects(executeTool(agent,'topography',{x1:-859,z1:366,x2,z2:366}),/integer/);
+    assert.equal(received.length,1);
+});
 test('native help advertises function calls rather than legacy inline-command syntax',async()=>{
     const help=await executeTool({},'help');
     assert.match(help,/Available native tools/);assert.match(help, /"name": "collectBlocks"/);
