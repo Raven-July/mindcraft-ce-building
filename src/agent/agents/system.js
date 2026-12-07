@@ -264,7 +264,7 @@ export class AgentSystem {
     }
     fingerprint() {return JSON.stringify(this.agent.bot?.inventory?.items()?.map(i=>[i.name,i.count])||[]);}
     snapshot() {return {version:1,goals:this.brain.goals.toJSON(),notes:this.rp.playerNotes,locations:this.agent.memory_bank?.getJson?.(),
-        directive:this.currentDirective,lastDirective:this.lastDirective,scope:this.scope()};}
+        directive:this.currentDirective,lastDirective:this.lastDirective,observationScaffold:this.agent.observationScaffold,scope:this.scope()};}
     scope() {return `${settings.host}:${settings.port}/${settings.world_id||this.agent.bot?.worldIdentity||'unknown'}/${this.agent.bot?.game?.dimension||'unknown'}`;}
     restore(state, turns = []) {
         if (state?.version === 1) this.saved = state;
@@ -281,6 +281,8 @@ export class AgentSystem {
             this.brain.goals.restore(this.saved.goals);
             this.rp.playerNotes=Object.assign(Object.create(null),this.saved.notes||{});
             if(this.saved.scope===this.scope()&&this.saved.locations) this.agent.memory_bank?.loadJson?.(this.saved.locations);
+            if(this.saved.scope===this.scope()&&this.saved.observationScaffold?.blocks?.length)
+                this.agent.observationScaffold=this.saved.observationScaffold;
             if(this.saved.scope===this.scope()&&this.saved.directive) {
                 this.lastDirective={...this.saved.directive,outcome:'paused'};
                 this.wake(this.saved.directive.source,`Restarted. Reassess this saved objective against fresh world state before resuming: ${this.saved.directive.objective}`);

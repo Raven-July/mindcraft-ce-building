@@ -165,6 +165,40 @@ test('observeFrom uses collision-only movement and restores configuration before
     assert.equal(f.stops(),1);
 });
 
+test('creative observeFrom flies and captures while hovering, without walking',async()=>{
+    setSettings({allow_vision:true});
+    const f=observeFixture(()=>{throw new Error('must not walk');});
+    f.bot.game={gameMode:'creative'}; f.bot.physics={gravity:0.08};
+    f.bot.creative={startFlying(){f.bot.physics.gravity=0;}};
+    f.bot.blockAt=()=>({name:'air',shapes:[]});
+    const result=await executeTool(f.agent,'observeFrom',{x:0.5,y:65,z:0.5,closeness:0.5});
+    assert.equal(result.status,'ok',result.text);assert.equal(f.captures(),1);
+    assert.equal(f.bot.entity.position.y,65);assert.equal(f.bot.physics.gravity,0);
+});
+
+test('creative flight rejects obstacles and cancellation stops future movement',async()=>{
+    setSettings({allow_vision:true});
+    const f=observeFixture(()=>{throw new Error('must not walk');});
+    f.bot.game={gameMode:'creative'}; f.bot.physics={gravity:0.08};
+    f.bot.creative={startFlying(){f.bot.physics.gravity=0;}};
+    f.bot.blockAt=p=>p.y===66 ? {name:'stone',shapes:[[0,0,0,1,1,1]]} : {name:'air',shapes:[]};
+    const blocked=await executeTool(f.agent,'observeFrom',{x:0.5,y:68,z:0.5});
+    assert.equal(blocked.status,'failed');assert.match(blocked.text,/blocked/);assert.equal(f.captures(),0);
+    f.bot.blockAt=()=>({name:'air',shapes:[]});
+    const pending=executeTool(f.agent,'observeFrom',{x:0.5,y:74,z:0.5});
+    await new Promise(resolve=>setTimeout(resolve,120));await f.agent.actions.stop();
+    assert.equal((await pending).status,'cancelled');const y=f.bot.entity.position.y;
+    await new Promise(resolve=>setTimeout(resolve,150));assert.equal(f.bot.entity.position.y,y);assert.equal(f.captures(),0);
+});
+
+test('explicit flight requires creative and movement strategy is validated',async()=>{
+    setSettings({allow_vision:true}); const f=observeFixture(()=>Promise.resolve());
+    f.bot.game={gameMode:'survival'};
+    const result=await executeTool(f.agent,'observeFrom',{x:0,y:64,z:0,movement:'fly'});
+    assert.equal(result.status,'failed');assert.match(result.text,/requires creative/);
+    await assert.rejects(executeTool(f.agent,'observeFrom',{x:0,y:64,z:0,movement:'teleport'}),/Movement must/);
+});
+
 test('observeFrom does not capture after movement failure or interruption near the destination',async()=>{
     setSettings({allow_vision:true});
     for(const move of [()=>Promise.reject(new Error('No path')),()=>Promise.resolve(false),bot=>{bot.interrupt_code=true;return Promise.resolve();}]) {

@@ -5,6 +5,9 @@ import BaseTool from '../base_tool.js';
 import Property from '../property.js';
 import { cancellable, assertActionOwner, onActionCleanup } from '../../action_context.js';
 import { toolResult } from '../../tool_result.js';
+import { flyObservation } from './observation_flight.js';
+import { buildObservationScaffold, cleanupObservationScaffold } from './observation_scaffold.js';
+import settings from '../../settings.js';
 
 const number = (name, description, required = false) => new Property(name, description, 'number', required);
 const orientation = [
@@ -49,16 +52,49 @@ class ObservePosition extends BaseTool {
 }
 
 class ObserveFrom extends BaseTool {
-    constructor() { super('observeFrom', 'Walk to a world coordinate without digging or placing blocks, then capture a first-person RGB view. If unreachable, choose another viewpoint or move separately before using observePosition. Screenshots enter the model context when native vision is configured.',
+    constructor() { super('observeFrom', 'Move to a world coordinate and capture a first-person RGB view. Auto flies in creative, otherwise walks without changing blocks. Explicit scaffold builds and removes a temporary pillar from suitable inventory blocks in survival at the current column; stand there first. Optionally choose scaffoldBlock. On interruption call cleanupObservationScaffold.',
         [number('x','Destination X.',true), number('y','Destination Y.',true), number('z','Destination Z.',true), ...orientation,
-            number('closeness','Maximum distance from destination, 0.5 to 8 blocks (default 2).'), number('timeoutMs','Movement timeout in milliseconds, 1000 to 120000 (default 30000).')]); }
-    async execute(agent, x, y, z, targetX, targetY, targetZ, yaw, pitch, closeness = 2, timeoutMs = 30000) {
+            number('closeness','Maximum distance from destination, 0.5 to 8 blocks (default 2).'), number('timeoutMs','Movement timeout in milliseconds, 1000 to 120000 (default 30000).'),
+            new Property('movement','Movement strategy: auto (default), walk, fly (creative only), or scaffold (survival pillar at current column).','string'),
+            new Property('scaffoldBlock','Optional inventory block name to use for scaffolding; omit to select suitable ordinary blocks automatically.','string')]); }
+    async execute(agent, x, y, z, targetX, targetY, targetZ, yaw, pitch, closeness = 2, timeoutMs = 30000, movement = 'auto', scaffoldBlock) {
         validateOrientation(targetX,targetY,targetZ,yaw,pitch);
         if (Math.abs(x) > 29999984 || Math.abs(z) > 29999984 || y < -2048 || y > 2048) throw new Error('Destination is outside valid world coordinates.');
         if (closeness < 0.5 || closeness > 8 || timeoutMs < 1000 || timeoutMs > 120000) throw new Error('Invalid closeness or timeoutMs.');
+        if (!['auto','walk','fly','scaffold'].includes(movement)) throw new Error('Movement must be auto, walk, fly, or scaffold.');
+        if(scaffoldBlock!==undefined && (movement!=='scaffold'||!scaffoldBlock.trim())) throw new Error('scaffoldBlock requires scaffold movement and a block name.');
         return await agent.actions.runAction('action:observeFrom', async () => {
             const bot = agent.bot;
             if (!bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)))) throw new Error('Destination chunk is not loaded.');
+            if (movement === 'scaffold') {
+                const blocked=agent.blocked_actions || settings.blocked_actions || [];
+                if(blocked.some(name=>['placeHere','placeBlockAt','digDown'].includes(name.replace(/^!/,''))))
+                    throw new Error('Scaffolding is disabled by blocked action settings.');
+                let result, failure, cleanup;
+                const originalYaw=bot.entity.yaw, originalPitch=bot.entity.pitch;
+                try {
+                    await buildObservationScaffold(agent,new Vec3(x,y,z),timeoutMs,scaffoldBlock);
+                    if(targetX===undefined && yaw===undefined) await bot.look(originalYaw,originalPitch,true);
+                    result=await capture(agent,targetX,targetY,targetZ,yaw,pitch,{x,y,z});
+                    const actual=result.metadata.actualPosition;
+                    if(Math.hypot(actual.x-x,actual.y-y,actual.z-z)>closeness+1)
+                        throw new Error('Bot moved away from the requested viewpoint before the screenshot was rendered.');
+                } catch(error) {failure=error;}
+                try {assertActionOwner(bot);cleanup=await cleanupObservationScaffold(agent,timeoutMs);}
+                catch(error) {cleanup={error:error.message,remaining:agent.observationScaffold?.blocks||[]};}
+                assertActionOwner(bot);
+                if(failure) throw new Error(`${failure.message} Scaffold cleanup: ${JSON.stringify(cleanup)}.`,{cause:failure});
+                result.metadata.scaffoldCleanup=cleanup;
+                result.text+=` Scaffold cleanup: ${JSON.stringify(cleanup)}.`;
+                if(cleanup.error) result.status='partial';
+                return result;
+            }
+            const creative=bot.game?.gameMode === 'creative';
+            if (movement === 'fly' && !creative) throw new Error('Flight requires creative mode.');
+            if (movement === 'fly' || (movement === 'auto' && creative)) {
+                await flyObservation(bot,new Vec3(x,y,z),timeoutMs);
+            } else {
+            if (bot.physics?.gravity === 0) throw new Error('Bot is flying; land before walking to the viewpoint.');
             const previous = bot.pathfinder.movements;
             const movements = new pf.Movements(bot);
             movements.canDig=false; movements.allow1by1towers=false; movements.allowParkour=false;
@@ -86,6 +122,7 @@ class ObserveFrom extends BaseTool {
                 assertActionOwner(bot);
                 if(moved===false||bot.interrupt_code) throw new Error('Movement interrupted.');
             } finally { cleanup(); unregister(); }
+            }
             assertActionOwner(bot);
             const p = bot.entity.position;
             if (Math.hypot(p.x-x,p.y-y,p.z-z) > closeness + 1) throw new Error(`Could not reach destination; actual position is ${p.x}, ${p.y}, ${p.z}.`);
@@ -95,6 +132,16 @@ class ObserveFrom extends BaseTool {
                 throw new Error('Bot moved away from the requested viewpoint before the screenshot was rendered.');
             return result;
         }, {timeout:(timeoutMs + 30000)/60000});
+    }
+}
+
+class CleanupObservationScaffold extends BaseTool {
+    constructor() {super('cleanupObservationScaffold','Remove the recorded temporary observation pillar from the top down when safely standing on it. Only removes matching recorded blocks; stops if changed or unsafe.',[]);}
+    async execute(agent) {
+        return await agent.actions.runAction('action:cleanupObservationScaffold',async()=>{
+            const result=await cleanupObservationScaffold(agent);
+            return toolResult('ok',`Observation scaffold cleanup: ${JSON.stringify(result)}.`);
+        },{timeout:1});
     }
 }
 
@@ -112,4 +159,4 @@ class ObservePlayer extends BaseTool {
     }
 }
 
-export const visionTools = [new ObservePosition(), new ObserveFrom(), new ObservePlayer()];
+export const visionTools = [new ObservePosition(), new ObserveFrom(), new ObservePlayer(), new CleanupObservationScaffold()];
