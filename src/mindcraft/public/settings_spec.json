@@ -71,6 +71,11 @@
         "description": "List of agents to only chat with. If empty, the bot will chat publicly",
         "default": []
     },
+    "observer_players": {
+        "type": "array",
+        "description": "Players whose instructions bots accept, but who do not receive private messages or broadcasts.",
+        "default": []
+    },
     "speak": {
         "type": "boolean",
         "description": "Whether to enable text-to-speech reading on the host machine",
@@ -238,6 +243,11 @@
         "default": true,
         "description": "Use RP to voice Brain replies; action narration is delivered directly."
     },
+    "player_like_mode": {
+        "type": "boolean",
+        "default": false,
+        "description": "Enable player-like behavior and an evolving personality for this agent."
+    },
     "brain_model": {
         "type": "string",
         "default": "",
@@ -275,7 +285,7 @@
     "brain_social_check_seconds": {
         "type": "number",
         "default": 90,
-        "description": "Seconds since the last social check or sent message before considering contact; the first check is staggered by up to 30 seconds. Zero disables these checks."
+        "description": "Maximum seconds between social checks; each interval is randomly selected from 30 seconds to this maximum (or fixed at the maximum if below 30). The countdown resets after a sent message. Zero disables these checks."
     },
     "brain_idle_seconds": {
         "type": "number",

@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import * as mindcraft from './mindcraft.js';
 import { readFileSync } from 'fs';
+import { attachPersonalitySetup, pendingPersonalities, submitPersonality, ensurePersonality, cancelPersonality } from './personality_setup.js';
 import {
     isAuthorizedControlRequest,
     resolveControlToken,
@@ -88,6 +89,7 @@ export function createMindServer(host_public = false, port = 8080) {
     const app = express();
     server = http.createServer(app);
     io = new Server(server);
+    attachPersonalitySetup(io);
     let shutdownRequested = false;
     const shutdown = () => {
         if (shutdownRequested) return;
@@ -211,7 +213,25 @@ export function createMindServer(host_public = false, port = 8080) {
         if (controlAuthorized()) {
             socket.join(CONTROL_ROOM);
             agentsStatusUpdate(socket);
+            for (const name of pendingPersonalities()) socket.emit('personality-setup',name);
         }
+
+        socket.on('personality-setup-submit', (name, choices, callback) => {
+            if (!requireControl(callback)) return;
+            try { submitPersonality(name, choices); callback?.({success:true}); }
+            catch (error) { callback?.({success:false,error:error.message}); }
+        });
+        socket.on('initialize-personality', async (name, callback) => {
+            if (!requireAgent(name, callback)) return;
+            try { callback({state:await ensurePersonality(name, () => socket.connected)}); }
+            catch (error) { callback({error:error.message}); }
+        });
+        socket.on('update-personality', (name, changes, callback) => {
+            if (!requireControl(callback)) return;
+            const target=agent_connections[name]?.socket;
+            if (!target) return callback?.({success:false,error:'Agent is not connected.'});
+            target.timeout(5000).emit('update-personality', changes, (error, result) => callback?.(error ? {success:false,error:'Agent did not respond.'} : result));
+        });
 
         socket.on('create-agent', async (settings, callback) => {
             if (!requireControl(callback)) return;
@@ -281,6 +301,7 @@ export function createMindServer(host_public = false, port = 8080) {
 
         socket.on('disconnect', () => {
             if (agent_connections[curAgentName]?.socket === socket) {
+                cancelPersonality(curAgentName);
                 console.log(`Agent ${curAgentName} disconnected`);
                 agent_connections[curAgentName].in_game = false;
                 agent_connections[curAgentName].socket = null;

@@ -115,6 +115,13 @@ class MindServerProxy {
             }
         });
 
+        this.socket.on('update-personality', (changes, callback) => {
+            try {
+                if (!this.agent?.personality) throw new Error('Player-like mode is not enabled.');
+                callback({success:true,state:this.agent.personality.update(changes)});
+            } catch (error) { callback({success:false,error:error.message}); }
+        });
+
         this.socket.on('get-full-state', (callback) => {
             try {
                 if (!this.agent || !this.getFullState) {
@@ -132,6 +139,11 @@ class MindServerProxy {
 
     setAgent(agent) {
         this.agent = agent;
+    }
+
+    initializePersonality(name) {
+        return new Promise((resolve,reject) => this.socket.emit('initialize-personality', name, response =>
+            response?.error ? reject(new Error(response.error)) : resolve(response.state)));
     }
 
     getAgents() {

@@ -64,6 +64,7 @@ export function getFullState(agent) {
     const state = {
         name: agent.name,
         agentSystem: {
+            personality: agent.personality?.snapshot() || null,
             nativeTools: agent.prompter.use_tools,
             brainEnabled: agent.prompter.use_brain,
             narration: narrationConfig(agent.prompter.profile).mode,

@@ -1,7 +1,13 @@
 diff --git a/node_modules/prismarine-viewer/viewer/lib/entity/Entity.js b/node_modules/prismarine-viewer/viewer/lib/entity/Entity.js
-index 8945452..dab25be 100644
 --- a/node_modules/prismarine-viewer/viewer/lib/entity/Entity.js
 +++ b/node_modules/prismarine-viewer/viewer/lib/entity/Entity.js
+@@ -169,5 +169,5 @@
+   const rootBones = []
+   for (const jsonBone of jsonModel.bones) {
+-    if (jsonBone.parent) bones[jsonBone.parent].add(bones[jsonBone.name])
++    if (jsonBone.parent && bones[jsonBone.parent]) bones[jsonBone.parent].add(bones[jsonBone.name])
+     else rootBones.push(bones[jsonBone.name])
+   }
 @@ -203,7 +203,7 @@ function getMesh (texture, jsonModel) {
  class Entity {
    constructor (version, type, scene) {
@@ -14,7 +20,7 @@ index 8945452..dab25be 100644
 diff --git a/node_modules/prismarine-viewer/viewer/lib/models.js b/node_modules/prismarine-viewer/viewer/lib/models.js
 --- a/node_modules/prismarine-viewer/viewer/lib/models.js
 +++ b/node_modules/prismarine-viewer/viewer/lib/models.js
-@@ -480,6 +480,6 @@ function matchProperties (block, properties) {
+@@ -480,6 +480,6 @@
  function getModelVariants (block, blockStates) {
    // air, cave_air, void_air and so on...
 -  if (block.name.includes('air')) return []
@@ -22,3 +28,35 @@ diff --git a/node_modules/prismarine-viewer/viewer/lib/models.js b/node_modules/
    const state = blockStates[block.name] ?? blockStates.missing_texture
    if (!state) return []
    if (state.variants) {
+diff --git a/node_modules/prismarine-viewer/viewer/lib/utils.js b/node_modules/prismarine-viewer/viewer/lib/utils.js
+--- a/node_modules/prismarine-viewer/viewer/lib/utils.js
++++ b/node_modules/prismarine-viewer/viewer/lib/utils.js
+@@ -12,4 +12,6 @@
+ const textureCache = {}
++const missingTextures = new Set()
++const textureAliases = { 'potion_bottle_splash.png': 'splash_potion.png' }
+ // todo not ideal, export different functions for browser and node
+ function loadTexture (texture, cb) {
+   if (process.platform === 'browser') {
+@@ -19,8 +21,20 @@
+   if (textureCache[texture]) {
+     cb(textureCache[texture])
+   } else {
+-    loadImage(path.resolve(__dirname, '../../public/' + texture)).then(image => {
++    const filename = path.basename(texture)
++    const resolvedTexture = textureAliases[filename]
++      ? texture.slice(0, -filename.length) + textureAliases[filename]
++      : texture
++    loadImage(path.resolve(__dirname, '../../public/' + resolvedTexture)).then(image => {
+       textureCache[texture] = new THREE.CanvasTexture(image)
++      cb(textureCache[texture])
++    }, error => {
++      if (!missingTextures.has(texture)) {
++        missingTextures.add(texture)
++        console.warn(`Viewer texture unavailable: ${texture} (${error.message})`)
++      }
++      const { createCanvas } = require('canvas')
++      textureCache[texture] = new THREE.CanvasTexture(createCanvas(1, 1))
+       cb(textureCache[texture])
+     })
+   }

@@ -8,8 +8,9 @@ export const brainTools=[
     },['objective']),
     functionTool('injectNote','Give new context to the running Task without restarting it.',{note:{type:'string'}}),
     functionTool('stopTask','Cancel current work.',{}),
-    functionTool('say','Say a useful user-facing message. Completion is reported once.',{message:{type:'string'}}),
-    functionTool('messagePlayer','Send a private message to an online player or bot without starting a conversation.',{player:{type:'string'},message:{type:'string'}},['player','message']),
+    functionTool('say','Record an inner thought for diagnostics only. No player or bot receives it as a message. Never use this to reply or coordinate.',{message:{type:'string'}}),
+    functionTool('messagePlayer','Send a private message to one online player or bot, including replies and coordination. Report actions as completed only when supported by results.',{player:{type:'string'},message:{type:'string'}},['player','message']),
+    functionTool('messageEveryone','Send the same message privately to all other online non-observer players. Recipients see that it is addressed to everyone. Use messagePlayer for one person. Report actions as completed only when supported by results.',{message:{type:'string'}},['message']),
     functionTool('wait','No action is needed now.',{}),
     functionTool('addGoal','Record a durable goal. Supply an inventory target when success can be measured.',{
         name:{type:'string'},description:{type:'string'},priority:{type:'number'},item:{type:'string'},count:{type:'integer'},

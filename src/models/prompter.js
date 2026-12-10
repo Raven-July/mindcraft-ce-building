@@ -329,6 +329,7 @@ export class Prompter {
         if (!key) throw new Error(`Unknown request source: ${source}`);
         const examples = this.use_tools ? {createExampleMessage: () => Promise.resolve('Use the native function interface, not inline !commands.')} : this.convo_examples;
         let prompt = await this.replaceStrings(this.profile[key] || '', messages, examples);
+        if (['conversation','brain','rp'].includes(source) && this.agent.personality) prompt += `\n${this.agent.personality.context()}`;
         if (source === 'brain') {
             const taskTools = getToolDefinitions(this.agent);
             prompt += '\nExact Task tool names available for grants (omit tools to grant the normal set): ' + taskTools.map(t => t.function.name).join(', ');
@@ -416,6 +417,7 @@ export class Prompter {
 
             let prompt = this.profile.conversing;
             prompt = await this.replaceStrings(prompt, messages, this.convo_examples);
+            if (this.agent.personality) prompt += `\n${this.agent.personality.context()}`;
             let generation;
 
             try {

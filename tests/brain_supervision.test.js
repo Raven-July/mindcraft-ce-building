@@ -10,6 +10,7 @@ import {History} from '../src/agent/history.js';
 import {Goals} from '../src/agent/goals/goals.js';
 import {getCommand} from '../src/agent/commands/index.js';
 import {setSettings} from '../src/agent/settings.js';
+import settings from '../src/agent/settings.js';
 import {Replay} from '../src/models/replay.js';
 import {writeFileSync} from 'node:fs';
 
@@ -145,6 +146,40 @@ test('a plain stop cancels immediately without invoking the Brain or an optional
     agent.decisions={enabled:true,triage:()=>{throw new Error('Stop must bypass classification');}};
     await system.handleMessage('Player','stop');assert.equal(counts().brainCalls,0);assert.equal(counts().stops,1);assert.equal(said[0][1],'Stopped.');
 });
+
+test('death pauses the active task and reassesses only after respawn',async t=>{
+    const {system}=setup(t);system.ready=true;
+    const item=system.ledger.add('Build shelter',{status:'running'});
+    system.currentDirective={objective:item.objective,taskId:item.id};
+    const sequence=system.onDeath();
+    assert.equal(system.ledger.get(item.id).status,'paused');
+    assert.equal(system.autonomyPaused,false);assert.equal(system.awaitingRespawn,true);
+    system.tick();assert.equal(system.pendingWake,null);
+    system.onRespawn(sequence);
+    assert.equal(system.awaitingRespawn,false);
+    assert.match(system.pendingWake.message,/respawned after dying/);
+    assert.match(system.pendingWake.message,/Build shelter/);
+    assert.match(system.pendingWake.message,/Do not assume previous actions completed/);
+});
+
+test('respawn respects explicit stops and ignores stale spawn completions',async t=>{
+    const {system}=setup(t);system.ready=true;
+    const old=system.onDeath(),latest=system.onDeath();
+    system.onRespawn(old);assert.equal(system.awaitingRespawn,true);
+    system.cancelTask();system.onRespawn(latest);
+    assert.equal(system.awaitingRespawn,false);assert.equal(system.autonomyPaused,true);
+    assert.equal(system.pendingWake,null);
+});
+
+test('messages received while dead are processed after respawn',async t=>{
+    const {system,counts}=setup(t,[turn(call('wait'))]);system.ready=true;
+    const sequence=system.onDeath();
+    await system.handleMessage('Player','Check the shelter');
+    assert.equal(counts().brainCalls,0);
+    system.onRespawn(sequence);await system.pending;
+    assert.equal(counts().brainCalls,1);
+    assert.ok(system.brain.message_history.some(m=>m.role==='user'&&m.content.includes('Check the shelter')));
+});
 test('decision triage ignores confident unrelated chat and uncertainty falls back to Brain',async t=>{
     const {system,agent,counts}=setup(t,[turn(call('wait'))]);
     agent.decisions={enabled:true,config:{min_probability:0.85},triage:()=>Promise.resolve({addressed:0.01})};
@@ -168,7 +203,8 @@ test('addressed stop uses the actual bot name and never needs inference',async t
     assert.equal(counts().brainCalls,0);assert.equal(counts().stops,1);assert.equal(said[0][1],'Stopped.');
 });
 test('a failed goal check prevents the rest of a completion announcement batch',async t=>{
-    const {system,said}=setup(t,[turn(call('completeGoal',{name:'logs'}),call('say',{message:'All done!'})),turn(call('say',{message:'I still need five logs.'}),call('wait'))]);
+    const {system,agent,said}=setup(t,[turn(call('completeGoal',{name:'logs'}),call('messagePlayer',{player:'Player',message:'All done!'})),turn(call('messagePlayer',{player:'Player',message:'I still need five logs.'}),call('wait'))]);
+    agent.bot.players={Player:{}};
     system.brain.goals.addGoal('logs','',1,[],{item:'oak_log',count:5});
     await system.handleMessage('Player','Are you done?');
     assert.deepEqual(said.map(s=>s[1]),['I still need five logs.']);
@@ -283,7 +319,8 @@ test('Brain receives recent conversation restored from memory before it has been
     assert.match(request.at(-1).content, /What passphrase/);
 });
 test('restart reassesses a saved objective against fresh inventory instead of replaying work',async t=>{
-    const {system,agent,said,counts}=setup(t,[turn(call('completeGoal',{name:'logs'}),call('say',{message:'The logs are already here.'}),call('wait'))]);
+    const {system,agent,said,counts}=setup(t,[turn(call('completeGoal',{name:'logs'}),call('messagePlayer',{player:'Player',message:'The logs are already here.'}),call('wait'))]);
+    agent.bot.players={Player:{}};
     agent.bot.inventory.items=()=>[{name:'oak_log',count:3}];
     system.brain.goals.addGoal('logs','',1,[],{item:'oak_log',count:3});
     const state={...system.snapshot(),directive:{id:'old',objective:'Collect three logs',source:'Player'}};
@@ -373,6 +410,20 @@ test('active work triggers an independent social check with online peers', async
     assert.match(wakes[0][1],/Social check/);assert.match(wakes[0][1],/Find food/);assert.match(wakes[0][1],/Partner/);
 });
 
+test('player-like social checks invite casual conversation without requiring a message', async t => {
+    const {system,agent}=setup(t); let now=0;system.now=()=>now;system.ready=true;
+    system.lastSocialCheck=0;system.lastIdleCheck=0;
+    agent.personality={context:()=>'',record:()=>{}};
+    agent.prompter.profile.brain_social_check_seconds=30;agent.prompter.profile.brain_idle_seconds=0;
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    now=30000;system.tick();
+    assert.match(system.pendingWake.message,/casual conversation/);
+    assert.match(system.pendingWake.message,/messageEveryone/);
+    assert.match(system.pendingWake.message,/may also wait/);
+});
+
 
 test('offline and failed deliveries remain queued; stop pauses delivery', async t => {
     const {system,agent,said}=setup(t); let now=1000000;system.now=()=>now;system.ready=true;
@@ -388,6 +439,63 @@ test('offline and failed deliveries remain queued; stop pauses delivery', async 
     system.cancelTask();now+=5000;await system.flushOutbox();assert.equal(attempts,1);
     system.autonomyPaused=false;await system.flushOutbox();
     assert.deepEqual(said.map(item=>item[1]),['Keep this']);assert.equal(system.outbox.length,0);
+});
+
+test('broadcast reaches online bots and human players and retains cooldown-queued recipients', async t => {
+    const {system,agent}=setup(t); let now=1000000; system.now=()=>now;
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Lucy',in_game:true},
+        {name:'Diana',in_game:true},{name:'Offline',in_game:false}]);
+    t.after(()=>convoManager.updateAgents([]));
+    agent.bot.players={TestBot:{},Lucy:{},Diana:{},Human:{}};
+    const sent=[];
+    agent.routeResponse=(peer,text,options)=>{sent.push({peer,text,options});return Promise.resolve();};
+    system.botMessageTimes.set('Lucy',[now]);
+    const result=JSON.parse(await system.apply(call('messageEveryone',{message:'Let us explore!'}),'Player'));
+    assert.deepEqual(result.recipients,['Lucy','Diana','Human']);
+    assert.deepEqual(result.sent,['Diana','Human']); assert.deepEqual(result.queued,['Lucy']);
+    assert.deepEqual(sent.map(x=>x.peer),['Diana','Human']);
+    assert.ok(sent.every(x=>x.text==='[Everyone] Let us explore!' && x.options.suppressBotMessageDiagnostic));
+    assert.equal(system.snapshot().outbox[0].kind,'broadcast');
+    now+=15000; await system.flushOutbox();
+    assert.deepEqual(sent.map(x=>x.peer),['Diana','Human','Lucy']);
+    assert.equal(system.outbox.length,0);
+});
+
+test('broadcast validates the full message before queuing and handles no online peers', async t => {
+    const {system,agent}=setup(t);
+    convoManager.updateAgents([{name:'TestBot',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    agent.bot.players={TestBot:{}};
+    assert.match(await system.messageEveryone('Hello'),/No other players/);
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Lucy',in_game:true}]);
+    agent.bot.players.Lucy={};
+    await assert.rejects(system.messageEveryone('x'.repeat(10000)),/too long/);
+    assert.equal(system.outbox.length,0);
+});
+
+test('observers receive neither instruction replies nor proactive messages or broadcasts', async t => {
+    const {system,agent,said}=setup(t);
+    settings.observer_players=['Raven_July'];
+    t.after(()=>{delete settings.observer_players;});
+    agent.bot.players={TestBot:{},Lucy:{},raven_july:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Lucy',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    await assert.rejects(system.apply(call('messagePlayer',{player:'raven_july',message:'Hello'}),'system'),/observer.*Do not send/);
+    assert.equal(await system.say('Raven_July','Task complete'),false);
+    system.outbox.push({id:'old',source:'Raven_July',text:'old message'});
+    const result=JSON.parse(await system.messageEveryone('Hello all'));
+    assert.deepEqual(result.recipients,['Lucy']);
+    assert.deepEqual(said,[['Lucy','[Everyone] Hello all']]);
+    assert.equal(system.outbox.length,0);
+});
+
+test('say records an inner thought and never sends it to the current speaker', async t => {
+    const {system,agent,said}=setup(t);const diagnostics=[];
+    agent.diagnostic=(role,text)=>diagnostics.push([role,text]);
+    const result=await system.apply(call('say',{message:'I should tell Lucy.'}),'Lucy');
+    assert.match(result,/no player received/i);
+    assert.deepEqual(diagnostics,[['Brain','I should tell Lucy.']]);
+    assert.deepEqual(said,[]);
 });
 
 
@@ -424,15 +532,18 @@ test('first social checks are independently staggered without delaying normal re
     const late=new AgentSystem(second.agent,{now:()=>1000,random:()=>0.5});
     t.after(()=>{early.cancelTask();late.cancelTask();});
     assert.equal(early.lastSocialCheck,1000);
-    assert.equal(late.lastSocialCheck,16000);
+    assert.equal(early.socialIntervalMs,30000);
+    assert.equal(late.lastSocialCheck,1000);
+    assert.equal(late.socialIntervalMs,60000);
     assert.equal(await early.say('Player','Hello'),true);
     assert.deepEqual(first.said,[['Player','Hello']]);
-    assert.equal(late.lastSocialCheck,16000);
+    assert.equal(late.lastSocialCheck,1000);
 });
 
 test('only actual delivery resets the social countdown and diagnostics do not', async t => {
     const {system,agent}=setup(t);let now=0;system.now=()=>now;system.lastSocialCheck=0;system.ready=true;
     agent.prompter.profile.brain_social_check_seconds=90;agent.prompter.profile.brain_idle_seconds=0;
+    system.random=()=>1;
     agent.bot.players={Partner:{}};
     convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
     t.after(()=>convoManager.updateAgents([]));
@@ -442,6 +553,21 @@ test('only actual delivery resets the social countdown and diagnostics do not', 
     now=25000;await system.flushOutbox();assert.equal(system.lastSocialCheck,25000);
     now=114999;system.tick();assert.ok(!system.pendingWake);
     now=115000;system.tick();assert.match(system.pendingWake.message,/Social check/);
+});
+
+test('social checks resample the interval on each check and successful message', async t => {
+    const {system,agent}=setup(t);let now=0;system.now=()=>now;system.ready=true;
+    agent.prompter.profile.brain_social_check_seconds=90;agent.prompter.profile.brain_idle_seconds=0;
+    let rolls=[0,0.5,0.999];system.random=()=>rolls.shift();system.resetSocialCheck();
+    agent.bot.players={Partner:{}};
+    convoManager.updateAgents([{name:'TestBot',in_game:true},{name:'Partner',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    system.wake=()=>{};
+    now=29999;system.tick();assert.equal(system.socialPending,null);
+    now=30000;system.tick();assert.equal(system.socialIntervalMs,60000);
+    system.socialPending=null;
+    now=35000;await system.say('Player','Hello');
+    assert.equal(system.lastSocialCheck,35000);assert.ok(system.socialIntervalMs>=89900&&system.socialIntervalMs<90000);
 });
 
 test('a queued social check is discarded after a message but preserves a task event', async t => {

@@ -29,7 +29,7 @@ export class TaskAgent {
                 ||this.agent.prompter.task_model||this.agent.prompter.chat_model;
             const template=this.agent.prompter.profile.task_agent||'';
             const header=template?await this.agent.prompter.replaceStrings(template,[]):'';
-            const prompt=`${header}\n${systemPrompt}\nUse native tools. Call taskDone when the assigned objective is verified complete, or taskBlocked with a specific blocker.\nObjective: ${description}`;
+            const prompt=`${header}\n${systemPrompt}${this.agent.personality ? `\n${this.agent.personality.context()}` : ''}\nUse native tools. Call taskDone when the assigned objective is verified complete, or taskBlocked with a specific blocker.\nObjective: ${description}`;
             return await this.runLoop([{role:'user',content:description}],prompt,false);
         } finally {
             this.is_running=false;this.currentTaskDescription=null;this.currentStep=0;

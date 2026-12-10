@@ -22,6 +22,8 @@ import { log, validateNameFormat, handleDisconnection } from './connection_handl
 import { pushPositionIfMoved } from './topography/service.js';
 import { Feed } from './topography/feed.js';
 import { BotMessageAssembler, splitBotMessage } from './dm_chunks.js';
+import { Personality } from './personality.js';
+import { isObserver } from './observers.js';
 
 /** The chat command that applies a profile's skin, or null when the profile doesn't set one. */
 export function skinCommand(profile) {
@@ -76,6 +78,9 @@ export class Agent {
         this.task = new Task(this, settings.task, taskStart);
         this.blocked_actions = settings.blocked_actions.concat(this.task.blocked_actions || []);
         blacklistCommands(this.blocked_actions);
+
+        const personality = (this.prompter.profile.player_like_mode ?? settings.player_like_mode) ? await serverProxy.initializePersonality(this.name) : null;
+        this.personality = personality ? new Personality(this.name, personality) : null;
 
         console.log(this.name, 'logging into minecraft...');
         this.bot = initBot(this.name);
@@ -179,7 +184,7 @@ export class Agent {
             if (message === "") return;
             if (/^\[[^\]]+\/(?:Brain|RP|Task|DM)\]/.test(message)) return;
             if (username === this.name) return;
-            if (settings.only_chat_with.length > 0 && !settings.only_chat_with.includes(username)) return;
+            if (settings.only_chat_with.length > 0 && !settings.only_chat_with.includes(username) && !isObserver(username)) return;
             try {
                 if (ignore_messages.some((m) => message.startsWith(m))) return;
 
@@ -187,10 +192,10 @@ export class Agent {
 
                 console.log(this.name, 'received message from', username, ':', message);
 
-                if (convoManager.isOtherAgent(username) && this.agentSystem?.agent?.prompter?.use_brain) {
+                if (convoManager.isOtherAgent(username)) {
                     this.botMessageAssembler ||= new BotMessageAssembler();
                     const assembled=this.botMessageAssembler.receive(username,message);
-                    if (assembled !== null) await this.handleMessage(username, assembled);
+                    if (assembled !== null && (this.agentSystem?.agent?.prompter?.use_brain || assembled.startsWith('[Everyone] '))) await this.handleMessage(username, assembled);
                 } else if (!convoManager.isOtherAgent(username)) {
                     let translation = await handleEnglishTranslation(message);
                     this.handleMessage(username, translation);
@@ -420,7 +425,7 @@ export class Agent {
         return used_command;
     }
 
-    async routeResponse(to_player, message) {
+    async routeResponse(to_player, message, {suppressBotMessageDiagnostic = false} = {}) {
         if (this.shut_up) return false;
         let self_prompt = to_player === 'system' || to_player === this.name;
         if (self_prompt && this.last_sender) {
@@ -428,6 +433,8 @@ export class Agent {
             // so it can respond to events like death but be routed back to the last sender
             to_player = this.last_sender;
         }
+
+        if (isObserver(to_player)) return false;
 
         if (this.prompter.use_brain && to_player && !['system', this.name, 'ADMIN'].includes(to_player)) {
             const isBot=convoManager.isOtherAgent(to_player);
@@ -437,7 +444,7 @@ export class Agent {
                 // Framing is only understood by the other Brain-mode bot. Human players
                 // get ordinary readable whispers.
                 this.bot.whisper(to_player,isBot ? parts[i].wire : parts[i].text);
-                if(isBot && settings.chat_bot_messages && this.diagnostic)
+                if(isBot && settings.chat_bot_messages && !suppressBotMessageDiagnostic && this.diagnostic)
                     this.diagnostic('DM',`To ${to_player}${parts.length>1?` (${i+1}/${parts.length})`:''}: ${parts[i].text}`);
             }
             if(parts.length) this.agentSystem?.mailbox?.add('out',to_player,message);
@@ -477,7 +484,7 @@ export class Agent {
 
         if (settings.only_chat_with.length > 0) {
             for (let username of settings.only_chat_with) {
-                this.bot.whisper(username, message);
+                if (!isObserver(username)) this.bot.whisper(username, message);
             }
             return true;
         }
@@ -525,10 +532,19 @@ export class Agent {
                 this.cleanKill(msg);
             }
         });
+        let deathSequence = null;
+        let deathStop = Promise.resolve();
         this.bot.on('death', () => {
-            this.agentSystem?.cancelTask();
+            try { this.personality?.record('death'); } catch (error) { console.warn('Personality update failed:', error.message); }
+            deathSequence = this.agentSystem?.onDeath() ?? null;
             this.actions.cancelResume();
-            this.actions.stop().catch(error => console.error('Error stopping after death:', error));
+            deathStop = this.actions.stop().catch(error => console.error('Error stopping after death:', error));
+        });
+        this.bot.on('spawn', () => {
+            if (deathSequence === null) return;
+            const sequence = deathSequence;
+            deathSequence = null;
+            void deathStop.then(() => this.agentSystem?.onRespawn(sequence));
         });
         this.bot.on('kicked', (reason) => {
             if (!this._disconnectHandled) {

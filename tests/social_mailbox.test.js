@@ -9,6 +9,14 @@ import convoManager from '../src/agent/conversation.js';
 import { setSettings } from '../src/agent/settings.js';
 import { serverProxy } from '../src/agent/mindserver_proxy.js';
 
+test('observers do not receive automatic responses', async () => {
+    setSettings({observer_players:['Raven_July']});
+    const sent=[];
+    const agent={name:'diana',prompter:{use_brain:false},openChat:message=>sent.push(message)};
+    assert.equal(await Agent.prototype.routeResponse.call(agent,'raven_july','Done'),false);
+    assert.deepEqual(sent,[]);
+});
+
 test('RP receives task ownership and message direction from its own perspective', async () => {
     const mailbox = new Mailbox(() => 123);
     mailbox.add('in', 'diana', 'I am building.');
@@ -62,6 +70,18 @@ test('bot private messages are mirrored to diagnostic public chat when enabled',
     await Agent.prototype.routeResponse.call(agent,'lucy','坐标确认。');
     assert.deepEqual(sent,[['lucy','坐标确认。']]);
     assert.deepEqual(diagnostics,[['DM','To lucy: 坐标确认。']]);
+});
+
+test('broadcast whispers do not mirror their contents to public diagnostics', async t => {
+    setSettings({chat_bot_messages:true});
+    convoManager.updateAgents([{name:'lucy',in_game:true}]);
+    t.after(()=>convoManager.updateAgents([]));
+    const sent=[],diagnostics=[];
+    const agent={name:'diana',prompter:{use_brain:true},agentSystem:{mailbox:new Mailbox()},
+        diagnostic:(role,text)=>diagnostics.push([role,text]),bot:{whisper:(peer,text)=>sent.push([peer,text])}};
+    await Agent.prototype.routeResponse.call(agent,'lucy','[Everyone] Hello',{suppressBotMessageDiagnostic:true});
+    assert.deepEqual(sent,[['lucy','[Everyone] Hello']]);
+    assert.deepEqual(diagnostics,[]);
 });
 
 test('chat_ingame disables public diagnostics without disabling private replies or dashboard output', async t => {

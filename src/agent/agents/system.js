@@ -10,6 +10,8 @@ import { responseProblem } from '../user_messages.js';
 import { TaskLedger } from './task_ledger.js';
 import { Mailbox } from './mailbox.js';
 import convoManager from '../conversation.js';
+import { splitBotMessage } from '../dm_chunks.js';
+import { isObserver } from '../observers.js';
 
 const sameObjective = (a,b) => String(a).trim().replace(/\s+/gu,' ').toLocaleLowerCase() ===
     String(b).trim().replace(/\s+/gu,' ').toLocaleLowerCase();
@@ -21,20 +23,45 @@ export class AgentSystem {
         this.rp=new RPAgent(agent);this.task=new TaskAgent(agent,this.queue);agent.taskAgent=this.task;
         this.pending=Promise.resolve();this.activeTask=null;this.generation=0;this.currentDirective=null;this.lastDirective=null;
         this.ready=false;this.lastCheck=now();this.retasks=0;this.lastFingerprint='';this.lastSaid=null;
-        this.lastIdleCheck=now();this.autonomyPaused=false;
-        // Stagger the first check without delaying startup or incoming messages.
+        this.lastIdleCheck=now();this.autonomyPaused=false;this.awaitingRespawn=false;this.deathSequence=0;this.respawnMessages=[];
         this.botMessageTimes=new Map();this.outbox=[];this.outboxFlushing=null;this.outboxRetryAt=new Map();
-        this.lastSocialCheck=now()+Math.floor(random()*30000);this.socialGeneration=0;this.socialPending=null;this.socialCheckSequence=0;
+        this.random=random;this.lastSocialCheck=now();this.socialIntervalMs=this.sampleSocialInterval();
+        this.socialGeneration=0;this.socialPending=null;this.socialCheckSequence=0;
     }
-    cancelTask() {
-        this.autonomyPaused=true;
+    sampleSocialInterval() {
+        const max=Number(this.agent.prompter.profile?.brain_social_check_seconds??settings.brain_social_check_seconds??90);
+        if(!Number.isFinite(max)||max<=0) return Infinity;
+        const min=Math.min(30,max);
+        return (min+this.random()*(max-min))*1000;
+    }
+    resetSocialCheck() {this.lastSocialCheck=this.now();this.socialIntervalMs=this.sampleSocialInterval();}
+    cancelTask({pauseAutonomy=true,reason='stopped'}={}) {
+        if(pauseAutonomy) this.autonomyPaused=true;
+        if(pauseAutonomy) this.respawnMessages=[];
         this.generation++;this.task.cancelTask();this.queue.clear();clearTimeout(this.wakeTimer);this.wakeTimer=null;
         this.agent.prompter?.cancelPending?.();this.pendingWake=null;this.socialPending=null;
         if(this.currentDirective) {
-            this.lastDirective={...this.currentDirective,outcome:'stopped'};
-            if(this.currentDirective.taskId && this.ledger.get(this.currentDirective.taskId)) this.ledger.update(this.currentDirective.taskId,{status:'cancelled'});
+            this.lastDirective={...this.currentDirective,outcome:reason==='death'?'paused':'stopped'};
+            if(this.currentDirective.taskId && this.ledger.get(this.currentDirective.taskId)) this.ledger.update(this.currentDirective.taskId,reason==='death'
+                ? {status:'paused',progress:'Interrupted by death; reassess after respawn.'} : {status:'cancelled'});
         }
         this.currentDirective=null;
+    }
+    onDeath() {
+        this.awaitingRespawn=true;
+        const sequence=++this.deathSequence;
+        this.cancelTask({pauseAutonomy:false,reason:'death'});
+        return sequence;
+    }
+    onRespawn(sequence) {
+        if(!this.awaitingRespawn||sequence!==this.deathSequence) return;
+        this.awaitingRespawn=false;
+        const messages=this.respawnMessages.splice(0);
+        for(const {source,message} of messages) void this.handleMessage(source,message).catch(error=>console.warn('Message after respawn:',error.message));
+        if(this.autonomyPaused||this.agent.shut_up) return;
+        this.lastIdleCheck=this.now();this.resetSocialCheck();
+        const prior=this.lastDirective?.outcome==='paused' ? this.lastDirective : null;
+        this.wake('system',`You have respawned after dying. Reassess your position, health, inventory, surroundings and priorities before deciding what to do. Do not assume previous actions completed or resume them blindly.${prior ? ` Interrupted task (id: ${prior.taskId||'unknown'}): ${prior.objective}` : ''}`);
     }
     async recordWorldEvent(note) {
         if (this.agent.prompter.use_brain) this.brain.message_history.push({ role: 'system', content: note });
@@ -49,7 +76,15 @@ export class AgentSystem {
             this.autonomyPaused=true;
             return Promise.resolve(this.agent.actions?.stop()).then(async()=>{await this.say(source,'Stopped.');return true;});
         }
+        if(this.awaitingRespawn) {
+            if(!['system',this.agent.name,'ADMIN'].includes(source)) this.respawnMessages.push({source,message});
+            return Promise.resolve(false);
+        }
         if(!['system',this.agent.name,'ADMIN'].includes(source)) {this.autonomyPaused=false;this.lastIdleCheck=this.now();}
+        if (this.agent.personality && convoManager.isOtherAgent(source)) {
+            try { this.agent.personality?.record('collaboration'); }
+            catch (error) { console.warn('Personality update failed:',error.message); }
+        }
         // A single-agent tool loop can run for many steps. Deliver new player
         // messages into that loop instead of waiting for the entire task to end.
         if (!this.agent.prompter.use_brain && this.task.is_running && this.task.requestRole === 'conversation' &&
@@ -71,7 +106,8 @@ export class AgentSystem {
                 // A reply to an earlier request must not silence the current one.
                 if (this.lastSaid?.source === source) this.lastSaid = null;
             }
-            if(this.agent.decisions?.enabled && !['system',this.agent.name,'ADMIN'].includes(source) && !supervision) {
+            const botBroadcast=convoManager.isOtherAgent(source) && message.startsWith('[Everyone] ');
+            if(this.agent.decisions?.enabled && !['system',this.agent.name,'ADMIN'].includes(source) && !supervision && !botBroadcast) {
                 const triage=await this.agent.decisions.triage(source,message);
                 if(interrupted()) return false;
                 const named=message.toLowerCase().includes(String(this.agent.name).toLowerCase());
@@ -122,7 +158,8 @@ export class AgentSystem {
         const decision=await this.brain.processRequest(source,message);
         if(interrupted()||!decision) return false;
         if(decision.operations) {
-            if(this.agent.diagnostic) await this.agent.diagnostic('Brain',`Decision: ${decision.operations.map(call=>call.name).join(', ')}${decision.text ? ` — ${decision.text}` : ''}`);
+            const privateBroadcast=decision.operations.some(call=>call.name==='messageEveryone');
+            if(this.agent.diagnostic) await this.agent.diagnostic('Brain',`Decision: ${decision.operations.map(call=>call.name).join(', ')}${decision.text && !privateBroadcast ? ` — ${decision.text}` : ''}`);
             let errorText='',terminal=false;
             for(const call of decision.operations) {
                 if(interrupted()) {this.brain.recordToolResult(call,'Cancelled before execution.');continue;}
@@ -130,7 +167,7 @@ export class AgentSystem {
                 let result;
                 try {
                     result=await this.apply(call,source,interrupted);
-                    if(['directTask','injectNote','stopTask','say','messagePlayer','wait'].includes(call.name)) terminal=true;
+                    if(['directTask','injectNote','stopTask','say','messagePlayer','messageEveryone','wait'].includes(call.name)) terminal=true;
                 } catch(error) {result=`Error: ${error.message}`;errorText=result;}
                 this.brain.recordToolResult(call,result);
             }
@@ -183,19 +220,15 @@ export class AgentSystem {
         }
         if(call.name==='say') {
             if(typeof a.message!=='string') throw new Error('say requires message');
-            if(source==='system'||source===this.agent.name) {await this.say(source,a.message);return 'Diagnostic recorded.';}
-            if(this.agent.prompter.profile?.use_rp_agent!==false) {
-                const recent=this.mailbox.forPeer(source).filter(m=>m.direction==='in').at(-1);
-                const reply=await this.rp.respond(source,recent?.text||a.message,{reply:a.message});
-                if(reply&&!interrupted()) {const sent=await this.say(source,reply);return sent==='queued'?'Reply queued for delivery.':sent?'Reply delivered.':'No reply sent.';}
-                return 'No reply sent.';
-            }
-            const sent=await this.say(source,a.message);return sent==='queued'?'Message queued for delivery.':sent?'Message delivered.':'No message sent.';
+            await this.agent.diagnostic?.('Brain',a.message);
+            return 'Inner thought recorded for diagnostics only; no player received a message.';
         }
         if(call.name==='messagePlayer') {
+            if(isObserver(a.player)) throw new Error(`${a.player} is an observer. Do not send them messages.`);
             if(!this.agent.bot?.players?.[a.player]) throw new Error(`Player ${a.player} is not online`);
             const sent=await this.say(a.player,a.message,true);return sent==='queued'?'Private message queued for delivery.':sent?'Private message sent.':'Message was not sent.';
         }
+        if(call.name==='messageEveryone') return await this.messageEveryone(a.message);
         if(call.name==='wait') return 'Waiting for relevant events.';
         if(call.name==='stopTask') {this.task.cancelTask();await this.agent.actions.stop();if(this.currentDirective?.taskId) this.ledger.update(this.currentDirective.taskId,{status:'cancelled'});this.currentDirective=null;return 'Task stopped.';}
         if(call.name==='injectNote') {
@@ -265,6 +298,8 @@ export class AgentSystem {
                 this.ledger.update(directive.taskId,{status:result.work_done?'completed':result.blocked?'blocked':'paused',
                     evidence:result.work_done?(result.chat_response||'Task reported completion without details.'):'',progress:result.chat_response||''});
                 this.currentDirective=null;this.brain.recordTaskOutcome(result);
+                try { this.agent.personality?.record(result.work_done ? 'task_completed' : result.blocked ? 'task_blocked' : ''); }
+                catch (error) { console.warn('Personality update failed:',error.message); }
                 if(this.agent.decisions?.enabled&&result.work_done) {
                     const goals=this.brain.goals.active().filter(g=>!g.target);
                     const completed=await this.agent.decisions.checkGoals(goals,{results:this.task.lastResults,inventory:this.fingerprint()});
@@ -318,7 +353,7 @@ export class AgentSystem {
                     (!this.autonomyPaused&&part.socialGeneration===this.socialGeneration));
                 if(!valid.length) return null;
                 if(valid.some(part=>part.socialGeneration!==undefined)) {
-                    this.lastSocialCheck=this.now();
+                    this.resetSocialCheck();
                     await this.agent.diagnostic?.('Brain','Social check: considering whether to contact an online peer.');
                 }
                 return `[Supervision event] ${valid.map(part=>part.message).join('\n')}`;
@@ -326,19 +361,22 @@ export class AgentSystem {
         } finally {if(socialCheckId!==undefined&&this.socialPending===socialCheckId) this.socialPending=null;}
     }
     tick() {
-        if(!this.ready) return;
+        if(!this.ready||this.awaitingRespawn) return;
         if(!this.autonomyPaused&&this.outbox.length) void this.flushOutbox().catch(error=>console.warn('Outbox:',error.message));
         if(!this.agent.prompter.use_brain) return;
         const socialSeconds=this.agent.prompter.profile?.brain_social_check_seconds??settings.brain_social_check_seconds??90;
-        if(!this.autonomyPaused&&!this.socialPending&&socialSeconds>0&&this.now()-this.lastSocialCheck>=socialSeconds*1000) {
-            this.lastSocialCheck=this.now();
+        if(!this.autonomyPaused&&!this.socialPending&&socialSeconds>0&&this.now()-this.lastSocialCheck>=Math.min(this.socialIntervalMs,socialSeconds*1000)) {
+            this.resetSocialCheck();
             const peers=convoManager.getInGameAgents().filter(name=>name!==this.agent.name&&this.agent.bot?.players?.[name]);
             if(peers.length) {
                 const recent=peers.map(peer=>({peer,messages:this.mailbox.forPeer(peer).slice(-3).map(({direction,text})=>({direction,text}))}));
                 const work=this.currentDirective ? `Current work: ${this.currentDirective.objective}. Action: ${this.agent.actions.currentActionLabel||'awaiting Task response'}. Progress: ${this.agent.actions.progress?.message||'no new progress reported'}. Recent tool results: ${JSON.stringify(this.task.lastResults||[]).slice(-2000)}.` : 'No task is currently running.';
                 const socialCheckId=++this.socialCheckSequence;
                 this.socialPending=socialCheckId;
-                this.wake('system',`[Social check] Online peers: ${peers.join(', ')}. ${work} Recent peer messages: ${JSON.stringify(recent).slice(-2000)}. Consider a natural message, question, shared idea, or coordination with a peer using messagePlayer. Respect any instruction to wait or stay; avoid repetition and invented facts. You may wait.`,{socialGeneration:this.socialGeneration,socialCheckId});
+                const socialPrompt=this.agent.personality
+                    ? 'Consider starting or continuing a casual conversation as well as coordinating work. A brief greeting, reaction, question, or observation about a real recent event can be worthwhile even when no help is needed. Let your personality and the recent conversation guide whether and whom to contact; avoid repeating messages or inventing events. Use messagePlayer for one person or messageEveryone for all online players. You may also wait.'
+                    : 'Consider a natural message, question, shared idea, or coordination with a peer using messagePlayer. Respect any instruction to wait or stay; avoid repetition and invented facts. You may wait.';
+                this.wake('system',`[Social check] Online peers: ${peers.join(', ')}. ${work} Recent peer messages: ${JSON.stringify(recent).slice(-2000)}. ${socialPrompt}`,{socialGeneration:this.socialGeneration,socialCheckId});
             }
         }
         if(!this.currentDirective) {
@@ -361,6 +399,7 @@ export class AgentSystem {
     async say(source,text,transform=false) {
         if(!text?.trim()||this.agent.shut_up) return false;
         if(source==='system'||source===this.agent.name) {await this.agent.diagnostic?.('Brain',text);return;}
+        if(isObserver(source)) return false;
         const generation=this.generation;
         if(this.lastSaid?.source===source&&this.lastSaid.text===text&&this.now()-this.lastSaid.at<10000) return false;
         if(transform&&this.agent.prompter.profile?.use_rp_agent!==false) text=await this.rp.transform(text,source);
@@ -379,10 +418,27 @@ export class AgentSystem {
         }
         return await this.deliverMessage(source,text);
     }
-    async deliverMessage(source,text) {
-        const delivered=await this.agent.routeResponse(source,text);
+    async messageEveryone(text) {
+        if(typeof text!=='string'||!text.trim()) throw new Error('messageEveryone requires a non-empty message');
+        if(this.agent.shut_up || this.autonomyPaused) return 'Messaging is paused.';
+        const others=Object.keys(this.agent.bot?.players || {}).filter(name=>name.toLowerCase()!==this.agent.name.toLowerCase());
+        const observers=others.filter(isObserver);
+        const recipients=others.filter(name=>!isObserver(name));
+        if(!recipients.length) return observers.length ? `Only observers are online; do not send messages to them: ${observers.join(', ')}.` : 'No other players are online.';
+        if(this.outbox.length+recipients.length>100) throw new Error('Outgoing message queue has insufficient space.');
+        const body=`[Everyone] ${text.trim()}`;
+        splitBotMessage(body); // Reject oversized broadcasts before queuing any recipient.
+        const messages=recipients.map(source=>({id:randomUUID(),source,text:body,kind:'broadcast',createdAt:this.now()}));
+        this.outbox.push(...messages);
+        await this.agent.history?.save();
+        await this.flushOutbox();
+        const queued=messages.filter(message=>this.outbox.some(entry=>entry.id===message.id)).map(message=>message.source);
+        return JSON.stringify({recipients, sent:recipients.filter(name=>!queued.includes(name)), queued, excludedObservers:observers});
+    }
+    async deliverMessage(source,text,options={}) {
+        const delivered=await this.agent.routeResponse(source,text,options);
         if(delivered===false) return false;
-        this.lastSocialCheck=this.now();this.socialGeneration++;
+        this.resetSocialCheck();this.socialGeneration++;
         this.lastSaid={source,text,at:this.now()};
         try {await this.agent.history?.add(this.agent.name,text);} catch(error) {console.warn('Reply history:',error.message);}
         return true;
@@ -394,13 +450,18 @@ export class AgentSystem {
             const attempted=new Set();
             for(const message of [...this.outbox]) {
                 if(this.autonomyPaused||attempted.has(message.source)) continue;
+                if(isObserver(message.source)) {
+                    this.outbox=this.outbox.filter(entry=>entry.id!==message.id);
+                    await this.agent.history?.save();
+                    continue;
+                }
                 attempted.add(message.source);
                 if(this.agent.bot?.players&&!this.agent.bot.players[message.source]) continue;
                 const now=this.now();
                 if(now<(this.outboxRetryAt.get(message.source)||0)) continue;
                 const recent=(this.botMessageTimes.get(message.source)||[]).filter(at=>now-at<120000);
                 if(recent.length>=4||(recent.length&&now-recent.at(-1)<15000)) continue;
-                try {if(!await this.deliverMessage(message.source,message.text)) continue;}
+                try {if(!await this.deliverMessage(message.source,message.text,{suppressBotMessageDiagnostic:message.kind==='broadcast'})) continue;}
                 catch(error) {this.outboxRetryAt.set(message.source,this.now()+5000);console.warn(`Message to ${message.source} remains queued:`,error.message);continue;}
                 this.outboxRetryAt.delete(message.source);
                 this.botMessageTimes.set(message.source,[...recent,this.now()]);

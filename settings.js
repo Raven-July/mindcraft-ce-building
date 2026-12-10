@@ -36,6 +36,7 @@ const settings = {
     // RP optionally rewrites Brain replies in character; it does not control actions/narration.
     "use_brain_agent": false,
     "use_rp_agent": true,
+    "player_like_mode": false, // optional player-like behavior and per-agent evolving personality
 
     // Optional fixed models for Brain/Task/RP. Empty uses the profile's main "model".
     // These role overrides apply in Brain mode; the normal single-agent loop uses "model".
@@ -118,6 +119,7 @@ const settings = {
     "load_memory": false,
     "init_message": "Respond with hello world and your name", // sends to all on spawn
     "only_chat_with": [], // users that the bots listen to and send general messages to. if empty it will chat publicly
+    "observer_players": [], // accept instructions from these players without sending them messages
 
     "speak": false,
     // allows all bots to speak through text-to-speech. 

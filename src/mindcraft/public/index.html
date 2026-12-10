@@ -417,6 +417,23 @@
     </div>
 
     <!-- Agent Settings Modal -->
+    <div id="personalityModal" class="modal-backdrop">
+        <div class="modal" style="max-width:560px;height:auto;max-height:90vh;">
+            <div class="modal-header"><h2 id="personalityTitle" style="margin:0;">Personality</h2></div>
+            <div class="modal-body">
+                <p id="personalityHelp"></p>
+                <label for="personalityGender">Gender</label>
+                <select id="personalityGender"><option value="">Random</option><option value="female">Female</option><option value="male">Male</option></select>
+                <p><label id="personalityDescriptionLabel" for="personalityDescription">Initial personality</label></p>
+                <textarea id="personalityDescription" maxlength="1000" rows="4" style="width:100%;box-sizing:border-box;" placeholder="Leave blank to generate from traits"></textarea>
+                <div id="personalityTraits"></div>
+                <p id="personalityError" style="color:#f44336;"></p>
+            </div>
+            <div class="modal-footer"><span id="personalityFooter" class="footer-left"></span><div><button id="personalityCancel" class="stop-btn">Cancel</button> <button id="personalitySave" class="start-btn">Save</button></div></div>
+        </div>
+    </div>
+
+    <!-- Agent Settings Modal -->
     <div id="agentSettingsModal" class="modal-backdrop">
         <div class="modal">
             <div class="modal-header">
@@ -448,6 +465,68 @@
         const agentLastMessage = {};
         const inventoryOpen = {};
         let currentAgents = [];
+        const personalityQueue = [];
+        let personalityEditing = null;
+        const traitLabels = {
+            curiosity:'好奇心', sociability:'社交倾向', caution:'谨慎程度', persistence:'坚持程度', creativity:'创造倾向',
+            generosity:'慷慨程度', trust:'信任倾向', patience:'耐心', competitiveness:'好胜心',
+            impulsiveness:'冲动程度', irritability:'易怒程度', hoarding:'囤积倾向'
+        };
+        const traitHints = {
+            curiosity:'低：熟悉环境；高：喜欢探索', sociability:'低：喜欢独处；高：喜欢交流',
+            caution:'低：敢于冒险；高：留意风险', persistence:'低：容易转换目标；高：坚持克服困难',
+            creativity:'低：偏好熟悉方案；高：喜欢尝试新设计', generosity:'低：不太愿意分享；高：乐于分享',
+            trust:'低：对陌生人多疑；高：容易相信别人', patience:'低：容易不耐烦；高：愿意等待',
+            competitiveness:'低：不太在意竞争；高：喜欢友好竞争', impulsiveness:'低：三思后行；高：容易一时冲动',
+            irritability:'低：情绪平稳；高：容易烦躁', hoarding:'低：按需保留；高：喜欢囤积资源'
+        };
+        const personalityModal = document.getElementById('personalityModal');
+        function showPersonality(name, state = null) {
+            personalityEditing = {name, setup:!state};
+            document.getElementById('personalityTitle').textContent = `${name} · Personality`;
+            document.getElementById('personalityHelp').textContent = state ? 'Edit this agent’s personality and traits.' : 'Choose gender and an initial personality. Leave either blank to generate it randomly.';
+            document.getElementById('personalityGender').value = state?.gender || '';
+            document.getElementById('personalityDescriptionLabel').textContent = state ? 'Personality description' : 'Initial personality';
+            document.getElementById('personalityDescription').value = state?.description || '';
+            document.getElementById('personalityError').textContent = '';
+            document.getElementById('personalityCancel').style.display = state ? '' : 'none';
+            const traits = document.getElementById('personalityTraits'); traits.replaceChildren();
+            if (state) for (const [key,label] of Object.entries(traitLabels)) {
+                const row=document.createElement('p'); const input=document.createElement('input');
+                input.type='number'; input.min='0'; input.max='100'; input.step='1'; input.value=state.traits[key]; input.id=`trait-${key}`;
+                const caption=document.createElement('label'); caption.htmlFor=input.id; caption.textContent=`${label} (0–100) `; caption.title=traitHints[key]; input.title=traitHints[key];
+                row.append(caption,input); traits.appendChild(row);
+            }
+            document.getElementById('personalityFooter').textContent = state ? 'Changes apply immediately.' : 'Complete setup here or in the terminal.';
+            personalityModal.style.display='flex';
+        }
+        function nextPersonalitySetup() {
+            if (!personalityEditing && personalityQueue.length) showPersonality(personalityQueue.shift());
+        }
+        socket.on('personality-setup', name => {
+            if (personalityEditing?.name !== name && !personalityQueue.includes(name)) personalityQueue.push(name);
+            nextPersonalitySetup();
+        });
+        socket.on('personality-setup-complete', name => {
+            const index=personalityQueue.indexOf(name); if(index>=0) personalityQueue.splice(index,1);
+            if (personalityEditing?.setup && personalityEditing.name===name) { personalityEditing=null; personalityModal.style.display='none'; nextPersonalitySetup(); }
+        });
+        document.getElementById('personalityCancel').onclick=()=>{personalityEditing=null;personalityModal.style.display='none';nextPersonalitySetup();};
+        document.getElementById('personalitySave').onclick=()=>{
+            const current=personalityEditing; if (!current) return;
+            const gender=document.getElementById('personalityGender').value;
+            const changes={description:document.getElementById('personalityDescription').value};
+            if (gender) changes.gender=gender;
+            if (!current.setup) changes.traits=Object.fromEntries(Object.keys(traitLabels).map(key=>[key,Number(document.getElementById(`trait-${key}`).value)]));
+            socket.emit(current.setup?'personality-setup-submit':'update-personality',current.name,changes,result=>{
+                if (!result?.success) {document.getElementById('personalityError').textContent=result?.error || 'Could not save personality.';return;}
+                if (personalityEditing===current) {personalityEditing=null;personalityModal.style.display='none';nextPersonalitySetup();}
+            });
+        };
+        function editPersonality(name) {
+            const state=window.lastStates?.[name]?.agentSystem?.personality;
+            if (state && !personalityEditing) showPersonality(name,state);
+        }
 
         // Item texture helpers (use PrismarineJS minecraft-assets CDN with graceful fallbacks)
         const BASE_ICON_VERSION_CANDIDATES = ['1.21.11'];
@@ -692,6 +771,12 @@
                             `Decisions: ${a.decisions?.enabled ? a.decisions.provider : 'off'}${a.decisions?.last_error ? ` · ${a.decisions.last_error}` : ''}`,
                         ];
                         agentSystemEl.textContent = lines.join('\n');
+                        const personalityEl=document.getElementById(`personality-${name}`);
+                        if (personalityEl) {
+                            const p=a.personality;
+                            personalityEl.textContent=p ? `${p.gender}\n${p.description}\n${Object.entries(p.traits).map(([key,value])=>`${traitLabels[key] || key}: ${value}`).join(' · ')}` : 'Player-like mode is off.';
+                            const edit=document.getElementById(`personality-edit-${name}`); if(edit) edit.disabled=!p;
+                        }
                         const taskListEl = document.getElementById(`taskList-${name}`);
                         if (taskListEl) {
                             const tasks = a.tasks || [];
@@ -992,6 +1077,11 @@
                             <details class="cell" style="grid-column: 1 / -1;">
                                 <summary>Agent status</summary>
                                 <div id="agentSystem-${agent.name}" style="white-space:pre-wrap;overflow-wrap:anywhere;">Waiting for state…</div>
+                            </details>
+                            <details class="cell" style="grid-column: 1 / -1;">
+                                <summary>Personality</summary>
+                                <div id="personality-${agent.name}" style="white-space:pre-wrap;overflow-wrap:anywhere;">Waiting for state…</div>
+                                <button class="neutral-btn" id="personality-edit-${agent.name}" onclick="editPersonality('${agent.name}')" disabled>Edit personality</button>
                             </details>
                             <details class="cell" style="grid-column: 1 / -1;">
                                 <summary>Task list</summary>
