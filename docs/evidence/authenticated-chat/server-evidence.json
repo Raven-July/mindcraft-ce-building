@@ -1,0 +1,19 @@
+{
+    "observedAtUtc":  "2026-12-10T09:11:47.2195466Z",
+    "serverVersion":  "1.21.4",
+    "onlineMode":  true,
+    "enforceSecureProfile":  true,
+    "patchedChatLogLines":  10,
+    "unpatchedChatLogLines":  10,
+    "chatValidationFailedLines":  0,
+    "disconnects":  [
+                        {
+                            "serverLocalTime":  "17:07:28",
+                            "reason":  "Disconnected"
+                        },
+                        {
+                            "serverLocalTime":  "17:10:17",
+                            "reason":  "Disconnected"
+                        }
+                    ]
+}

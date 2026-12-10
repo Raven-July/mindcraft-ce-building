@@ -1,0 +1,18 @@
+{
+  "description": "Sanitized evidence from real sequential single-account signed self-echo runs. Unsigned-command regression NOT covered. No new live run in this follow-up.",
+  "trackedSummaries": [
+    "summary.json",
+    "server-evidence.json",
+    "provenance.json"
+  ],
+  "retainedLocalReports": {
+    "patched.json": "3ee9b0fb6b4292566b2b0b03c8f378581d510266a109aad0496c2f2e799fc887",
+    "unpatched.json": "5cba14ce8633c84a33ca68c6f9047d460b749f0a383e2732ad7d96730ddeeed6",
+    "summary.json": "046afdf76db1d09a5b9dbda41a69487767c05e3138c42452ff11c70585e299a6",
+    "server-evidence.json": "4c800242b97fdd9d06c74c50dcd3576900c10f865658171539e7701a882d874c",
+    "provenance.json": "f04f5a60a66468df6934112928aa5f532f8c079629d8730cef9b1cda2c92b66b",
+    "official-dns.json": "ca2627ed62d85689f441d40dabdedf7878aad0fa09e558eb6fd65b1b95580630",
+    "maintainer-evidence.zip": "4ca8971392013f5e9e89916029e7633ade064b3bf53c1efa503e2b81eb20e069"
+  },
+  "localDirectory": "tmp/authenticated-chat (Git-ignored; never add wholesale)"
+}

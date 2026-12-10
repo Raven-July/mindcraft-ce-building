@@ -1,0 +1,9 @@
+{
+  "package": "minecraft-protocol",
+  "version": "1.68.0",
+  "officialTarball": "https://registry.npmjs.org/minecraft-protocol/-/minecraft-protocol-1.68.0.tgz",
+  "integrity": "sha512-atAGg/fhIVqyK6voWvED5QA+4ah65PNwpoDnkHawWhVzQbwFii77KcF6OpsU/Xlbi0o9GpihHiPdORSxXEA+Ug==",
+  "lockfileIntegrity": "sha512-atAGg/fhIVqyK6voWvED5QA+4ah65PNwpoDnkHawWhVzQbwFii77KcF6OpsU/Xlbi0o9GpihHiPdORSxXEA+Ug==",
+  "isolatedRoot": "tmp/authenticated-chat/unpatched/package",
+  "transitiveDependencies": "resolved from existing pinned node_modules; pristine protocol package is isolated"
+}

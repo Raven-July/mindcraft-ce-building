@@ -1,0 +1,146 @@
+[
+    {
+        "label":  "patched",
+        "startedAt":  "2026-12-10T09:07:11.486Z",
+        "finishedAt":  "2026-12-10T09:07:27.974Z",
+        "status":  "passed",
+        "signedIncoming":  10,
+        "verifiedIncoming":  1,
+        "connectedAtEnd":  true,
+        "coreScenarioCovered":  false,
+        "rows":  [
+                     {
+                         "round":  1,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "000008",
+                         "seedOffset":  0,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  2,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00000e",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  3,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00800f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  4,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00e00f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  5,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00f80f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     }
+                 ]
+    },
+    {
+        "label":  "unpatched",
+        "startedAt":  "2026-12-10T09:10:00.731Z",
+        "finishedAt":  "2026-12-10T09:10:17.813Z",
+        "status":  "passed",
+        "signedIncoming":  10,
+        "verifiedIncoming":  1,
+        "connectedAtEnd":  true,
+        "coreScenarioCovered":  false,
+        "rows":  [
+                     {
+                         "round":  1,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "000008",
+                         "seedOffset":  0,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  2,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00000e",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  3,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00800f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  4,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00e00f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     },
+                     {
+                         "round":  5,
+                         "before":  1,
+                         "after":  0,
+                         "packet":  "chat_command_signed",
+                         "count":  1,
+                         "bitset":  "00f80f",
+                         "seedOffset":  1,
+                         "followupOffset":  0,
+                         "followupQueued":  1,
+                         "connected":  true
+                     }
+                 ]
+    }
+]
