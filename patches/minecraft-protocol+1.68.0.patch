@@ -1,0 +1,37 @@
+diff --git a/node_modules/minecraft-protocol/src/client/chat.js b/node_modules/minecraft-protocol/src/client/chat.js
+--- a/node_modules/minecraft-protocol/src/client/chat.js
++++ b/node_modules/minecraft-protocol/src/client/chat.js
+@@ -382,3 +382,3 @@
+-  function getAcknowledgements () {
++  function getAcknowledgements (commit = true) {
+     let acc = 0
+     const acknowledgements = []
+@@ -389,6 +389,6 @@
+       if (message) {
+         acc |= 1 << i
+         acknowledgements.push(message.signature)
+-        message.pending = false
++        if (commit) message.pending = false
+       }
+     }
+@@ -411,8 +411,10 @@
+     if (message.startsWith('/')) {
+       const command = message.slice(1)
+       if (mcData.supportFeature('useChatSessions')) { // 1.19.3+
+-        const { acknowledged, acknowledgements } = getAcknowledgements()
+         const canSign = client.profileKeys && client._session
++        // Unsigned commands since 1.20.5 carry no acknowledgements.
++        const carriesAcknowledgements = canSign || !mcData.supportFeature('seperateSignedChatCommandPacket')
++        const { acknowledged, acknowledgements } = getAcknowledgements(carriesAcknowledgements)
+         const chatPacket = {
+           command,
+           timestamp: options.timestamp,
+@@ -423,7 +425,7 @@
+           acknowledged
+         }
+         client.write((mcData.supportFeature('seperateSignedChatCommandPacket') && canSign) ? 'chat_command_signed' : 'chat_command', chatPacket)
+-        client._lastSeenMessages.pending = 0
++        if (carriesAcknowledgements) client._lastSeenMessages.pending = 0
+       } else {
+         client.write('chat_command', {
+           command,
