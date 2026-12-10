@@ -4,7 +4,7 @@ import settings from '../settings.js';
 import { asToolResult, toolResult, toolResultText } from '../tool_result.js';
 import { ToolNarrator } from '../narration.js';
 import { parseObject, chatText, functionTool, validateArguments } from './structured.js';
-import { playerNarration, problemMessage } from '../user_messages.js';
+import { playerNarration, problemMessage, responseProblem } from '../user_messages.js';
 
 const controls = [
     functionTool('taskDone','Declare the assigned objective complete, with factual evidence.',{summary:{type:'string'}},[]),
@@ -30,7 +30,7 @@ export class TaskAgent {
             const prompt=`${header}\n${systemPrompt}\nUse native tools. Call taskDone when the assigned objective is verified complete, or taskBlocked with a specific blocker.\nObjective: ${description}`;
             return await this.runLoop([{role:'user',content:description}],prompt,false);
         } finally {
-            this.is_running=false;this.currentTaskDescription=null;this.currentStep=0;
+            this.is_running=false;this.currentTaskDescription=null;this.currentStep=0;this.messageQueue?.clear();
         }
     }
     async runLoop(history,prompt=null,conversation=true,shouldInterrupt=()=>false,maxSteps=settings.agent_max_steps??50) {
@@ -47,9 +47,43 @@ export class TaskAgent {
             narrator=new ToolNarrator(this.agent,this.source);
             this.narrator=narrator;
             this.requestRole=conversation?'conversation':'task';
-            for(let step=1;step<=maxSteps;step++) {
-                this.currentStep=step;
-                for(const item of this.messageQueue?.drain()||[]) {
+            let step=0;
+            const objective=this.currentTaskDescription||history.findLast(m=>m.role==='user')?.content||'';
+            const consumeUpdates=async()=>{
+                let consumed=false;
+                while(conversation&&step<maxSteps&&this.messageQueue?.hasItems()&&!this.cancelJob&&!shouldInterrupt()) {
+                    const item=this.messageQueue.dequeue();
+                    if(item.type==='cancel') {this.cancelTask();break;}
+                    if(item.shouldInterrupt?.()) continue;
+                    consumed=true;this.currentStep=++step;
+                    const update={role:'user',content:`[Update from ${item.source}]: ${item.message}`};
+                    history.push(update);
+                    // A separate, tool-free turn can answer one sender without
+                    // changing the ongoing task's narrator or renewing budgets.
+                    let reply;
+                    narrator.startThinking();
+                    try {
+                        const [text,calls]=await this.agent.prompter.promptTools([...history,
+                            {role:'user',content:`Answer only ${item.source}'s latest update above, briefly, using the conversation and tool results for context. Do not initiate another conversation or claim new actions. The active task (${objective}) will resume with this update; no tools are available in this reply turn.`},
+                        ],[]);
+                        reply=calls.length?problemMessage():chatText(text);
+                    } catch(error) {
+                        reply=responseProblem(error);
+                    } finally {narrator.endThinking();}
+                    if(this.cancelJob||shouldInterrupt()) break;
+                    if(item.shouldInterrupt?.()) continue;
+                    if(reply) {
+                        await this.replyToUpdate?.(item.source,reply);
+                        history.push({role:'assistant',content:reply});
+                    }
+                }
+                return consumed;
+            };
+            while(step<maxSteps) {
+                await consumeUpdates();
+                if(step>=maxSteps||this.cancelJob||shouldInterrupt()) break;
+                this.currentStep=++step;
+                for(const item of conversation?[]:this.messageQueue?.drain()||[]) {
                     if(item.type==='cancel') this.cancelTask();
                     else history.push({role:'user',content:`[Update from ${item.source}]: ${item.message}`});
                 }
@@ -71,8 +105,14 @@ export class TaskAgent {
                 await narrator.assistant(visible,{hasCalls:calls.length>0,question:parsed?.input_from_user_needed===true});
                 let handoff=null;
                 let batchExecuted=0;
+                let yieldForMessages=false;
                 for(const call of calls) {
                     if(this.cancelJob||shouldInterrupt()) break;
+                    if(yieldForMessages) {
+                        history.push({role:'tool',name:call.name,tool_call_id:call.id,
+                            content:'NOT executed: a new conversation message arrived. Reassess it before choosing further tools.'});
+                        continue;
+                    }
                     const control=!conversation&&controls.find(t=>t.function.name===call.name);
                     let result;
                     try {
@@ -110,12 +150,17 @@ export class TaskAgent {
                     await this.agent.history?.add('system',`${call.name}: ${content}`);
                     this.lastResults.push({name:call.name,...result});this.lastResults=this.lastResults.slice(-8);
                     if(!control) await narrator.afterTool(result,call);
+                    // Finish the tool-call transcript, then service messages
+                    // before executing another tool selected from stale context.
+                    if(conversation&&this.messageQueue?.hasItems()) yieldForMessages=true;
                     if(handoff) break;
                 }
+                const hadUpdates=await consumeUpdates();
                 await this.agent.history?.save();
                 if(handoff) return {...handoff,steps:step,usedTool};
                 if(executed>=callLimit) return {chat_response:"I'm having trouble finishing this. Could you give me a smaller next step?",steps:step,work_done:false,usedTool};
                 if(!calls.length) {
+                    if(conversation&&hadUpdates&&step<maxSteps) continue;
                     if(conversation) return {chat_response:visible,steps:step,work_done:true,usedTool};
                     if(parsed?.work_done===true) return {chat_response:visible,steps:step,work_done:true,usedTool};
                     noTools++;
@@ -138,7 +183,7 @@ export class TaskAgent {
         }
     }
     cancelTask() {
-        this.cancelJob=true;this.narrator?.close();
+        this.cancelJob=true;this.narrator?.close();this.messageQueue?.clear();
         if(this.requestRole) this.agent.prompter?.cancelPending?.(this.requestRole);
     }
     _parseResponse(text) {return parseObject(text);}

@@ -171,17 +171,19 @@ test('task lifecycle releases running state after a provider failure', async () 
     assert.equal(task.currentTaskDescription, null);
 });
 
-test('native agent serializes overlapping conversations and stop invalidates queued requests', async () => {
+test('native agent keeps one active conversation and stop invalidates queued requests', async () => {
     setSettings({agent_max_steps: 3});
     let resolve;
     let count = 0;
     const waiting = new Promise(done => {resolve = done;});
+    let started;
+    const entered = new Promise(done => {started = done;});
     const agent = {name: 'TestBot', history: {getHistory: () => [...input], add: () => Promise.resolve(), save: () => Promise.resolve()},
-        prompter: {use_brain: false, promptTools: () => {count++; return waiting;}}, routeResponse: () => Promise.resolve()};
+        prompter: {use_brain: false, promptTools: () => {count++; started(); return waiting;}}, routeResponse: () => Promise.resolve()};
     const system = new AgentSystem(agent);
     const first = system.handleMessage('Player', 'hi', () => false, 3);
     const second = system.handleMessage('Player', 'again', () => false, 3);
-    await Promise.resolve();
+    await entered;
     assert.equal(count, 1);
     system.cancelTask();
     resolve(['old response', []]);
